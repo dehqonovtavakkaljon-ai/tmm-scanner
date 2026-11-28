@@ -7,7 +7,24 @@ o‘chirish mumkin. **«📤 Yuborish (N)»** bosilganda VIN'lar botga qaytadi (
 bot ularni oddiy yozilgan VIN kabi tekshiradi (ombor geozonasi, takror, chegara) va darhol yuboradi.
 
 - Sahifa **serverga murojaat qilmaydi** — faqat statik fayl. Bot tokeni, parol va boshqa sirlar yo‘q.
-- Bir yuborishda ko‘pi bilan 190 ta VIN (Telegram `sendData` chegarasi — 4096 bayt).
+- Bir yuborishda ko‘pi bilan 185 ta VIN (Telegram `sendData` chegarasi — 4096 bayt, joylashuv bilan).
+
+## 📍 Avtomatik joylashuv
+
+Bot manzilga tanlangan ombor zonasini qo‘shadi: `?w=<ombor>&lat=&lng=&r=<metr>&s=scan|loc`.
+Sahifa ochilganda GPS olinadi (Telegram `LocationManager`, bo‘lmasa brauzer `geolocation.watchPosition`) va holat ko‘rsatiladi:
+«📍 Joylashuv aniqlanmoqda…» / «✅ Ombor hududidasiz (N m)» / «❌ Ombor hududidan tashqaridasiz».
+
+- **`s=loc`** — joylashuv qadami (ombor tanlangandan keyin): kamera ochilmaydi, «✅ Joylashuvni tasdiqlash»
+  faqat hudud ichida faol → `{"t":"loc","loc":{…}}`. Bot sektor raqamini so‘raydi.
+- **`s=scan`** — VIN yig‘ish: yangi VIN faqat yangi (≤ 2 daqiqa), aniq (≤ 200 m) va hudud ichidagi nuqta bo‘lsa qo‘shiladi.
+  Hududdan tashqarida yangi VIN qo‘shilmaydi, lekin «📤 Yuborish (N)» ishlaydi →
+  `{"t":"vins","v":[…],"loc":{lat,lng,acc,ts} /* oxirgi ICHKI nuqta */,"cur":{…} /* hozirgi, ixtiyoriy */}`.
+- Zona tekshiruvi sahifada faqat ko‘rsatish uchun. **Server** `loc` ni qayta tekshiradi: aniqlik ≤ 200 m, vaqti kelajakda
+  emas (± 2 daqiqa soat farqi) va eskirmagan (tasdiqlash — 2 daqiqa, VIN'lar — 30 daqiqa), ombor hududida.
+  Yaroqsiz yoki yo‘q bo‘lsa — botdagi 📍 / jonli joylashuv qoidasi; u ham bo‘lmasa rad etiladi (sababi bilan).
+- Joylashuvga ruxsat berilmasa — xabar chiqadi: botda «📍 Joylashuvni yuborish» yoki jonli joylashuvni ulashing
+  (VIN yig‘ish baribir mumkin, qarorni server botdagi joylashuv bo‘yicha qiladi).
 - Kameraga ruxsat berilmasa — VIN'ni qo‘lda kiritish maydoni chiqadi.
 - Kutubxonalar CDN dan: `telegram-web-app.js` va `zxing-wasm` (jsDelivr). Brauzerda `BarcodeDetector`
   DataMatrix bilan bo‘lsa (Android Chrome), o‘sha ishlatiladi.

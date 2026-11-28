@@ -4,7 +4,8 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
     <title>TMM skaner</title>
-    <!-- Telegram Mini App: botdagi «📷 Skaner» tugmasi ochadi. Serverga murojaat yo‘q — VIN'lar sendData bilan botga qaytadi. -->
+    <!-- Telegram Mini App: botdagi «📷 Skaner» tugmasi ochadi. Serverga murojaat yo‘q — VIN'lar va GPS nuqtasi sendData bilan botga qaytadi.
+         URL: ?w=<ombor>&lat=&lng=&r=<m>&s=scan|loc — ombor zonasi (bot qo‘shadi). Zona tekshiruvi bu yerda faqat ko‘rsatish uchun, qaror serverda. -->
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <!-- Shtrix-kod kutubxonasi (DataMatrix, QR, Code128, Code39). Brauzerda BarcodeDetector bo‘lsa, avval o‘sha ishlatiladi. -->
     <script src="https://cdn.jsdelivr.net/npm/zxing-wasm@2/dist/iife/reader/index.js"></script>
@@ -26,6 +27,11 @@
         .frame.hit { border-color: #34c759; }
         .status { padding: 10px 14px; font-size: 14px; color: var(--hint); min-height: 40px; }
         .status.error { color: var(--danger); }
+        .geo { margin: 10px 10px 0; padding: 10px 12px; border-radius: 10px; background: var(--card); font-size: 14px; }
+        .geo.ok { background: #34c75922; }
+        .geo.bad { background: #d9302522; color: var(--danger); }
+        .geo button { margin-top: 8px; width: 100%; padding: 10px; border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-text); font-size: 14px; display: none; }
+        .loc-panel { display: none; padding: 16px 14px; font-size: 15px; line-height: 1.4; }
         .list { list-style: none; margin: 0; padding: 0 10px 90px; }
         .list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: var(--card); border-radius: 10px; padding: 10px 12px; margin-bottom: 6px; font: 600 15px ui-monospace, Menlo, monospace; letter-spacing: .5px; }
         .list li.fresh { animation: flash .6s ease-out; }
@@ -38,6 +44,12 @@
     </style>
 </head>
 <body>
+<div class="geo" id="geo">📍 Joylashuv aniqlanmoqda…<button type="button" id="geoSettings">⚙️ Joylashuv ruxsatini yoqish</button></div>
+<div class="loc-panel" id="locPanel">
+    <b id="locTitle">Ombor hududida ekaningizni tasdiqlash</b>
+    <p>Telefon GPS i aniqlangach, pastdagi «✅ Joylashuvni tasdiqlash» tugmasini bosing. Keyin botda sektor raqamini yuborasiz
+        va VIN'larni shu skaner bilan yig‘asiz.</p>
+</div>
 <div class="camera" id="camera">
     <video id="video" playsinline muted></video>
     <div class="frame" id="frame"></div>
@@ -54,8 +66,13 @@
 <script>
 (function () {
     'use strict';
-    // Bot tomoni bilan bir xil: 4096 baytli sendData chegarasi ichida (har bir VIN ~20 bayt)
-    var MAX_VINS = 190;
+    // Bot tomoni bilan bir xil: 4096 baytli sendData chegarasi ichida (har bir VIN ~20 bayt + joylashuv ~140 bayt)
+    var MAX_VINS = 185;
+    var SEND_MAX_BYTES = 4096;
+    // Joylashuv: serverdagi tekshiruv bilan bir xil chegaralar (server baribir qayta tekshiradi)
+    var MAX_ACCURACY_M = 200;          // undan yomon aniqlik — hisobga olinmaydi
+    var FRESH_MS = 2 * 60 * 1000;      // VIN qo‘shish / tasdiqlash uchun oxirgi nuqta shu vaqtdan eski bo‘lmasin
+    var INSIDE_SEND_MAX_MS = 28 * 60 * 1000; // yuborishda oxirgi ICHKI nuqta (server: 30 daqiqa)
     var VIN_RE = /(?:^|[^A-Z0-9])I?([A-HJ-NPR-Z0-9]{17})(?![A-Z0-9])/g;
     var FORMATS_NATIVE = ['data_matrix', 'qr_code', 'code_128', 'code_39'];
     var FORMATS_ZXING = ['DataMatrix', 'QRCode', 'Code128', 'Code39'];
@@ -71,6 +88,21 @@
     var ctx = canvas.getContext('2d', { willReadFrequently: true });
     var detector = null;
     var busy = false;
+
+    var query = new URLSearchParams(window.location.search);
+    var LOC_ONLY = query.get('s') === 'loc';
+    var ZONE = (function () {
+        var lat = parseFloat(query.get('lat')), lng = parseFloat(query.get('lng')), r = parseFloat(query.get('r'));
+        if (!isFinite(lat) || !isFinite(lng) || !(r > 0)) return null;
+        return { name: query.get('w') || 'Ombor', lat: lat, lng: lng, r: r };
+    })();
+    var geoEl = document.getElementById('geo');
+    var geoSettings = document.getElementById('geoSettings');
+    var fix = null;          // oxirgi GPS nuqtasi {lat, lng, acc, ts}
+    var lastInside = null;   // oxirgi ombor hududi ICHIDAGI (aniq) nuqta
+    var geoError = null;     // 'denied' | 'unavailable'
+    var geoStarted = false;
+    var lastBlockedAt = 0;
 
     function setStatus(text, isError) {
         statusEl.textContent = text;
@@ -121,8 +153,23 @@
 
     function updateMainButton() {
         if (!tg) return;
+        if (LOC_ONLY) {
+            var state = geoState();
+            if (geoError) { tg.MainButton.hide(); return; }
+            if (canConfirm()) {
+                tg.MainButton.setText('✅ Joylashuvni tasdiqlash');
+                tg.MainButton.enable();
+            } else {
+                tg.MainButton.setText(state === 'outside' ? 'Ombor hududidan tashqarida' : '📍 Joylashuv aniqlanmoqda…');
+                tg.MainButton.disable();
+            }
+            tg.MainButton.show();
+            return;
+        }
+        // Yig‘ilgan VIN'larni yuborish hududdan tashqarida ham mumkin (server oxirgi ichki nuqtani tekshiradi)
         if (vins.length) {
             tg.MainButton.setText('📤 Yuborish (' + vins.length + ')');
+            tg.MainButton.enable();
             tg.MainButton.show();
         } else {
             tg.MainButton.hide();
@@ -131,7 +178,17 @@
 
     function addFromText(text) {
         var added = null;
-        extractVins(text).forEach(function (vin) {
+        var found = extractVins(text).filter(function (vin) { return vins.indexOf(vin) < 0; });
+        if (found.length && !canAddVins()) {
+            // Ombor hududidan tashqarida / joylashuv hali yo‘q — yangi VIN qo‘shilmaydi (yig‘ilganlarni yuborish mumkin)
+            setStatus(blockedText(), true);
+            if (Date.now() - lastBlockedAt > 1500) { // kamera har kadrda o‘qiydi — tebranish siyrakroq
+                lastBlockedAt = Date.now();
+                haptic('error');
+            }
+            return;
+        }
+        found.forEach(function (vin) {
             if (vins.indexOf(vin) >= 0) return;
             if (vins.length >= MAX_VINS) {
                 setStatus('Chegara: bir yuborishda ko‘pi bilan ' + MAX_VINS + ' ta VIN. Avval yuboring.', true);
@@ -150,11 +207,158 @@
         }
     }
 
-    function send() {
-        if (!vins.length) return;
-        var payload = JSON.stringify({ t: 'vins', v: vins.slice().reverse() });
-        if (tg) tg.sendData(payload); // Mini App yopiladi, bot VIN'larni tekshirib yuboradi
+    function bytes(text) { return new TextEncoder().encode(text).length; }
+
+    function packFix(f) {
+        return { lat: Math.round(f.lat * 1e6) / 1e6, lng: Math.round(f.lng * 1e6) / 1e6, acc: Math.max(1, Math.round(f.acc)), ts: Math.round(f.ts) };
     }
+
+    function send() {
+        if (!tg) return;
+        if (LOC_ONLY) {
+            if (!canConfirm()) return;
+            tg.sendData(JSON.stringify({ t: 'loc', loc: packFix(fix) }));
+            return;
+        }
+        if (!vins.length) return;
+        var body = { t: 'vins', v: vins.slice().reverse() };
+        // loc — oxirgi ombor hududi ICHIDAGI nuqta (zona bo‘lmasa — oxirgi aniq nuqta); cur — hozirgi nuqta (ixtiyoriy)
+        var loc = ZONE
+            ? (lastInside && Date.now() - lastInside.ts <= INSIDE_SEND_MAX_MS ? lastInside : null)
+            : (fix && fix.acc <= MAX_ACCURACY_M ? fix : null);
+        if (loc) body.loc = packFix(loc);
+        if (fix && fix !== loc) body.cur = packFix(fix);
+        var payload = JSON.stringify(body);
+        if (bytes(payload) > SEND_MAX_BYTES && body.cur) {
+            delete body.cur;
+            payload = JSON.stringify(body);
+        }
+        tg.sendData(payload); // Mini App yopiladi, bot VIN'lar va joylashuvni tekshirib yuboradi
+    }
+
+    // ---------------------------------------------------------------- joylashuv (GPS)
+
+    function distanceMeters(lat1, lon1, lat2, lon2) {
+        var toRad = Math.PI / 180;
+        var dLat = (lat2 - lat1) * toRad, dLon = (lon2 - lon1) * toRad;
+        var a = Math.pow(Math.sin(dLat / 2), 2) + Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.pow(Math.sin(dLon / 2), 2);
+        return 2 * 6371000 * Math.asin(Math.sqrt(Math.min(1, Math.max(0, a))));
+    }
+
+    function fresh(f) { return !!f && Date.now() - f.ts <= FRESH_MS; }
+    function distanceOf(f) { return ZONE ? Math.round(distanceMeters(ZONE.lat, ZONE.lng, f.lat, f.lng)) : null; }
+
+    /** 'pending' | 'weak' | 'inside' | 'outside' | 'nozone' | 'denied' | 'unavailable' */
+    function geoState() {
+        if (!fresh(fix)) return geoError || 'pending';
+        if (!(fix.acc <= MAX_ACCURACY_M)) return 'weak';
+        if (!ZONE) return 'nozone';
+        return distanceOf(fix) <= ZONE.r ? 'inside' : 'outside';
+    }
+
+    /**
+     * Yangi VIN qo‘shish: hozirgi aniq nuqta ombor hududida bo‘lsa. Joylashuvga ruxsat yo‘q / GPS ishlamasa — qo‘shiladi,
+     * server botdagi (jonli) joylashuv bo‘yicha tekshiradi. Zona noma’lum bo‘lsa — server hal qiladi.
+     */
+    function canAddVins() {
+        var state = geoState();
+        return state === 'inside' || state === 'nozone' || state === 'denied' || state === 'unavailable';
+    }
+
+    function canConfirm() {
+        var state = geoState();
+        return state === 'inside' || state === 'nozone';
+    }
+
+    function blockedText() {
+        var state = geoState();
+        if (state === 'outside') return '❌ Ombor hududidan tashqaridasiz — yangi VIN qo‘shilmaydi.' + (vins.length ? ' Yig‘ilganlarni yuborishingiz mumkin.' : '');
+        if (state === 'weak') return '📍 GPS aniqligi past — yangi VIN qo‘shilmaydi. Ochiq joyga chiqing.';
+        return '📍 Joylashuv aniqlanmoqda… VIN qo‘shish uchun kuting.';
+    }
+
+    function renderGeo() {
+        var state = geoState();
+        var text, cls = '';
+        var where = ZONE ? '«' + ZONE.name + '»' : 'ombor';
+        switch (state) {
+            case 'inside':
+                text = '✅ Ombor hududidasiz (' + distanceOf(fix) + ' m, ±' + Math.round(fix.acc) + ' m)'; cls = 'ok'; break;
+            case 'outside':
+                text = '❌ Ombor hududidan tashqaridasiz: ' + where + ' dan ' + distanceOf(fix) + ' m (ruxsat ' + ZONE.r + ' m)' +
+                    (LOC_ONLY ? '' : ' — yangi VIN qo‘shilmaydi'); cls = 'bad'; break;
+            case 'weak':
+                text = '📍 GPS aniqligi past (±' + Math.round(fix.acc) + ' m). Ochiq joyga chiqing, kuting…'; cls = 'bad'; break;
+            case 'nozone':
+                text = '📍 Joylashuv aniqlandi (±' + Math.round(fix.acc) + ' m). Ombor hududini bot tekshiradi.'; cls = 'ok'; break;
+            case 'denied':
+                text = '❌ Joylashuvga ruxsat berilmadi. Ruxsatni yoqing yoki botda «📍 Joylashuvni yuborish» / jonli joylashuvni ulashing.'; cls = 'bad'; break;
+            case 'unavailable':
+                text = '❌ Joylashuvni aniqlab bo‘lmadi. Botda «📍 Joylashuvni yuborish» yoki jonli joylashuvni ulashing.'; cls = 'bad'; break;
+            default:
+                text = '📍 Joylashuv aniqlanmoqda…';
+        }
+        geoEl.firstChild.nodeValue = text;
+        geoEl.className = 'geo' + (cls ? ' ' + cls : '');
+        var lm = tg && tg.LocationManager;
+        geoSettings.style.display = state === 'denied' && lm && lm.isInited ? 'block' : 'none';
+        updateMainButton();
+    }
+
+    function onFix(lat, lng, acc, ts) {
+        if (!isFinite(lat) || !isFinite(lng)) return;
+        geoError = null;
+        fix = { lat: lat, lng: lng, acc: isFinite(acc) && acc > 0 ? acc : 9999, ts: ts || Date.now() };
+        if (ZONE && fix.acc <= MAX_ACCURACY_M && distanceOf(fix) <= ZONE.r) lastInside = fix;
+        renderGeo();
+    }
+
+    function onGeoError(kind) {
+        if (fresh(fix)) return; // vaqtinchalik xato — oxirgi nuqta hali yangi
+        geoError = kind;
+        renderGeo();
+    }
+
+    function startBrowserGeo() {
+        if (geoStarted) return;
+        geoStarted = true;
+        if (!navigator.geolocation) { onGeoError('unavailable'); return; }
+        navigator.geolocation.watchPosition(function (pos) {
+            onFix(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, pos.timestamp || Date.now());
+        }, function (e) {
+            onGeoError(e && e.code === 1 ? 'denied' : 'unavailable');
+        }, { enableHighAccuracy: true, maximumAge: 10000, timeout: 30000 });
+    }
+
+    /** Telegram LocationManager (Bot API 8.0+): ruxsat Telegram ichida so‘raladi; bo‘lmasa — brauzer geolokatsiyasi */
+    function startGeo() {
+        var lm = tg && tg.LocationManager;
+        if (!lm || !(tg.isVersionAtLeast && tg.isVersionAtLeast('8.0'))) { startBrowserGeo(); return; }
+        var fallback = setTimeout(startBrowserGeo, 4000); // init javob bermasa
+        lm.init(function () {
+            if (geoStarted) return;
+            clearTimeout(fallback);
+            if (!lm.isLocationAvailable) { startBrowserGeo(); return; }
+            geoStarted = true;
+            (function poll() {
+                lm.getLocation(function (data) {
+                    if (data) {
+                        onFix(data.latitude, data.longitude, data.horizontal_accuracy, Date.now());
+                    } else if (lm.isAccessRequested && !lm.isAccessGranted) {
+                        onGeoError('denied');
+                    } else {
+                        onGeoError('unavailable');
+                    }
+                    setTimeout(poll, data ? 8000 : 15000);
+                });
+            })();
+        });
+    }
+
+    geoSettings.addEventListener('click', function () {
+        var lm = tg && tg.LocationManager;
+        if (lm && lm.openSettings) lm.openSettings();
+    });
 
     // ---------------------------------------------------------------- dekoderlar
 
@@ -241,7 +445,7 @@
         var area = document.getElementById('manual');
         var before = vins.length;
         addFromText(area.value);
-        if (vins.length === before) setStatus('Matnda yangi VIN topilmadi (17 belgi).', true);
+        if (vins.length === before && canAddVins()) setStatus('Matnda yangi VIN topilmadi (17 belgi).', true);
         area.value = '';
     });
 
@@ -249,12 +453,25 @@
         tg.ready();
         tg.expand();
         if (tg.MainButton) tg.MainButton.onClick(send);
-        if (tg.enableClosingConfirmation) tg.enableClosingConfirmation();
+        if (!LOC_ONLY && tg.enableClosingConfirmation) tg.enableClosingConfirmation();
     } else {
         setStatus('Bu sahifa Telegram botidagi «📷 Skaner» tugmasi orqali ochilishi kerak.', true);
     }
-    render();
-    startCamera();
+    if (LOC_ONLY) {
+        // Joylashuv qadami: sektor hali tanlanmagan — faqat ombor hududini tasdiqlash, kamera ochilmaydi
+        document.getElementById('camera').style.display = 'none';
+        listEl.style.display = 'none';
+        emptyEl.style.display = 'none';
+        statusEl.style.display = 'none';
+        document.getElementById('locPanel').style.display = 'block';
+        if (ZONE) document.getElementById('locTitle').textContent = '«' + ZONE.name + '» ombori hududida ekaningizni tasdiqlash';
+        updateMainButton();
+    } else {
+        render();
+        startCamera();
+    }
+    startGeo();
+    setInterval(renderGeo, 5000); // nuqta eskirsa holat «aniqlanmoqda» ga qaytadi
 })();
 </script>
 </body>
