@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>TMM skaner</title>
+    <!-- Telegram Mini App: botdagi «📷 Skaner» tugmasi ochadi. Serverga murojaat yo‘q — VIN'lar sendData bilan botga qaytadi. -->
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <!-- Shtrix-kod kutubxonasi (DataMatrix, QR, Code128, Code39). Brauzerda BarcodeDetector bo‘lsa, avval o‘sha ishlatiladi. -->
+    <script src="https://cdn.jsdelivr.net/npm/zxing-wasm@2/dist/iife/reader/index.js"></script>
+    <style>
+        :root {
+            --bg: var(--tg-theme-bg-color, #ffffff);
+            --text: var(--tg-theme-text-color, #111111);
+            --hint: var(--tg-theme-hint-color, #8a8a8a);
+            --accent: var(--tg-theme-button-color, #2481cc);
+            --accent-text: var(--tg-theme-button-text-color, #ffffff);
+            --card: var(--tg-theme-secondary-bg-color, #f2f2f5);
+            --danger: var(--tg-theme-destructive-text-color, #d93025);
+        }
+        * { box-sizing: border-box; }
+        body { margin: 0; font-family: -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+        .camera { position: relative; width: 100%; aspect-ratio: 4 / 3; background: #000; overflow: hidden; }
+        video { width: 100%; height: 100%; object-fit: cover; display: block; }
+        .frame { position: absolute; inset: 18% 14%; border: 3px solid rgba(255, 255, 255, .85); border-radius: 14px; box-shadow: 0 0 0 999px rgba(0, 0, 0, .25); pointer-events: none; transition: border-color .15s; }
+        .frame.hit { border-color: #34c759; }
+        .status { padding: 10px 14px; font-size: 14px; color: var(--hint); min-height: 40px; }
+        .status.error { color: var(--danger); }
+        .list { list-style: none; margin: 0; padding: 0 10px 90px; }
+        .list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: var(--card); border-radius: 10px; padding: 10px 12px; margin-bottom: 6px; font: 600 15px ui-monospace, Menlo, monospace; letter-spacing: .5px; }
+        .list li.fresh { animation: flash .6s ease-out; }
+        @keyframes flash { from { background: #34c75955; } }
+        .list button { border: 0; background: transparent; color: var(--danger); font-size: 20px; line-height: 1; padding: 2px 6px; cursor: pointer; }
+        .empty { text-align: center; color: var(--hint); padding: 18px; font-size: 14px; }
+        .fallback { padding: 16px; display: none; }
+        .fallback textarea { width: 100%; min-height: 90px; font: 15px ui-monospace, Menlo, monospace; padding: 8px; border-radius: 10px; border: 1px solid var(--hint); background: var(--card); color: var(--text); }
+        .fallback button { margin-top: 8px; width: 100%; padding: 12px; border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-text); font-size: 15px; }
+    </style>
+</head>
+<body>
+<div class="camera" id="camera">
+    <video id="video" playsinline muted></video>
+    <div class="frame" id="frame"></div>
+</div>
+<div class="status" id="status">Kamera ishga tushirilmoqda…</div>
+<div class="fallback" id="fallback">
+    <p>Kamera ochilmadi. VIN'larni qo‘lda kiriting (har biri yangi qatordan) yoki botga rasm yuboring.</p>
+    <textarea id="manual" placeholder="XWB…"></textarea>
+    <button type="button" id="manualAdd">Qo‘shish</button>
+</div>
+<ul class="list" id="list"></ul>
+<div class="empty" id="empty">Hali VIN yo‘q. Kamerani shtrix-kod / QR / DataMatrix ga qarating.</div>
+
+<script>
+(function () {
+    'use strict';
+    // Bot tomoni bilan bir xil: 4096 baytli sendData chegarasi ichida (har bir VIN ~20 bayt)
+    var MAX_VINS = 190;
+    var VIN_RE = /(?:^|[^A-Z0-9])I?([A-HJ-NPR-Z0-9]{17})(?![A-Z0-9])/g;
+    var FORMATS_NATIVE = ['data_matrix', 'qr_code', 'code_128', 'code_39'];
+    var FORMATS_ZXING = ['DataMatrix', 'QRCode', 'Code128', 'Code39'];
+
+    var tg = window.Telegram && window.Telegram.WebApp;
+    var video = document.getElementById('video');
+    var frame = document.getElementById('frame');
+    var statusEl = document.getElementById('status');
+    var listEl = document.getElementById('list');
+    var emptyEl = document.getElementById('empty');
+    var vins = [];
+    var canvas = document.createElement('canvas');
+    var ctx = canvas.getContext('2d', { willReadFrequently: true });
+    var detector = null;
+    var busy = false;
+
+    function setStatus(text, isError) {
+        statusEl.textContent = text;
+        statusEl.className = 'status' + (isError ? ' error' : '');
+    }
+
+    /** Matndan (URL bo‘lsa ham: …/vin_code_info/<VIN>) 17 belgili VIN'lar */
+    function extractVins(text) {
+        var found = [];
+        var upper = String(text || '').toUpperCase();
+        var m;
+        VIN_RE.lastIndex = 0;
+        while ((m = VIN_RE.exec(upper)) !== null) {
+            if (/[0-9]/.test(m[1]) && found.indexOf(m[1]) < 0) found.push(m[1]);
+        }
+        return found;
+    }
+
+    function haptic(type) {
+        try {
+            if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred(type);
+            else if (navigator.vibrate) navigator.vibrate(type === 'success' ? 60 : [30, 40, 30]);
+        } catch (e) { /* tebranish ixtiyoriy */ }
+    }
+
+    function render(freshVin) {
+        listEl.innerHTML = '';
+        vins.forEach(function (vin, index) {
+            var li = document.createElement('li');
+            if (vin === freshVin) li.className = 'fresh';
+            var label = document.createElement('span');
+            label.textContent = (index + 1) + '. ' + vin;
+            var remove = document.createElement('button');
+            remove.type = 'button';
+            remove.setAttribute('aria-label', "O‘chirish");
+            remove.textContent = '✕';
+            remove.addEventListener('click', function () {
+                vins.splice(vins.indexOf(vin), 1);
+                render();
+            });
+            li.appendChild(label);
+            li.appendChild(remove);
+            listEl.appendChild(li);
+        });
+        emptyEl.style.display = vins.length ? 'none' : 'block';
+        updateMainButton();
+    }
+
+    function updateMainButton() {
+        if (!tg) return;
+        if (vins.length) {
+            tg.MainButton.setText('📤 Yuborish (' + vins.length + ')');
+            tg.MainButton.show();
+        } else {
+            tg.MainButton.hide();
+        }
+    }
+
+    function addFromText(text) {
+        var added = null;
+        extractVins(text).forEach(function (vin) {
+            if (vins.indexOf(vin) >= 0) return;
+            if (vins.length >= MAX_VINS) {
+                setStatus('Chegara: bir yuborishda ko‘pi bilan ' + MAX_VINS + ' ta VIN. Avval yuboring.', true);
+                haptic('warning');
+                return;
+            }
+            vins.unshift(vin);
+            added = vin;
+        });
+        if (added) {
+            haptic('success');
+            frame.classList.add('hit');
+            setTimeout(function () { frame.classList.remove('hit'); }, 300);
+            setStatus('✅ ' + added + ' · jami ' + vins.length);
+            render(added);
+        }
+    }
+
+    function send() {
+        if (!vins.length) return;
+        var payload = JSON.stringify({ t: 'vins', v: vins.slice().reverse() });
+        if (tg) tg.sendData(payload); // Mini App yopiladi, bot VIN'larni tekshirib yuboradi
+    }
+
+    // ---------------------------------------------------------------- dekoderlar
+
+    function setupNativeDetector() {
+        if (!('BarcodeDetector' in window)) return Promise.resolve(null);
+        return window.BarcodeDetector.getSupportedFormats().then(function (supported) {
+            var formats = FORMATS_NATIVE.filter(function (f) { return supported.indexOf(f) >= 0; });
+            // DataMatrix bo‘lmasa (UzAuto yorlig‘i) — zxing-wasm ishonchliroq
+            if (formats.indexOf('data_matrix') < 0) return null;
+            return new window.BarcodeDetector({ formats: formats });
+        }).catch(function () { return null; });
+    }
+
+    function zxingRead(imageData) {
+        var lib = window.ZXingWASM;
+        if (!lib) return Promise.reject(new Error('Shtrix-kod kutubxonasi yuklanmadi'));
+        var options = { formats: FORMATS_ZXING, tryHarder: true, maxNumberOfSymbols: 4 };
+        var fn = lib.readBarcodes || lib.readBarcodesFromImageData;
+        return fn(imageData, options).then(function (results) {
+            return (results || []).map(function (r) { return r.text; });
+        });
+    }
+
+    function scanFrame() {
+        if (busy || video.readyState < 2 || !video.videoWidth) return Promise.resolve();
+        busy = true;
+        var job;
+        if (detector) {
+            job = detector.detect(video).then(function (codes) {
+                return codes.map(function (c) { return c.rawValue; });
+            });
+        } else {
+            // Kadr markaziy qismi (ramka) — tezroq va aniqroq
+            var w = video.videoWidth, h = video.videoHeight;
+            var cw = Math.round(w * 0.8), ch = Math.round(h * 0.8);
+            canvas.width = cw;
+            canvas.height = ch;
+            ctx.drawImage(video, (w - cw) / 2, (h - ch) / 2, cw, ch, 0, 0, cw, ch);
+            job = zxingRead(ctx.getImageData(0, 0, cw, ch));
+        }
+        return job.then(function (texts) {
+            texts.forEach(addFromText);
+        }).catch(function (e) {
+            setStatus(e.message || String(e), true);
+        }).then(function () { busy = false; });
+    }
+
+    function loop() {
+        scanFrame().then(function () { setTimeout(loop, detector ? 120 : 250); });
+    }
+
+    function showFallback(message) {
+        setStatus(message, true);
+        document.getElementById('camera').style.display = 'none';
+        document.getElementById('fallback').style.display = 'block';
+    }
+
+    function startCamera() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            showFallback('Bu qurilmada kamera mavjud emas yoki ruxsat berilmagan.');
+            return;
+        }
+        navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+        }).then(function (stream) {
+            video.srcObject = stream;
+            return video.play();
+        }).then(function () {
+            return setupNativeDetector();
+        }).then(function (native) {
+            detector = native;
+            setStatus('Kamerani shtrix-kod / QR / DataMatrix ga qarating. Har bir yangi VIN tebranish bilan qo‘shiladi.');
+            loop();
+        }).catch(function (e) {
+            var denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
+            showFallback(denied
+                ? 'Kameraga ruxsat berilmadi. Telegram/telefon sozlamalarida kamera ruxsatini yoqing yoki VIN ni qo‘lda kiriting.'
+                : 'Kamerani ochib bo‘lmadi: ' + (e && e.message ? e.message : e));
+        });
+    }
+
+    document.getElementById('manualAdd').addEventListener('click', function () {
+        var area = document.getElementById('manual');
+        var before = vins.length;
+        addFromText(area.value);
+        if (vins.length === before) setStatus('Matnda yangi VIN topilmadi (17 belgi).', true);
+        area.value = '';
+    });
+
+    if (tg) {
+        tg.ready();
+        tg.expand();
+        if (tg.MainButton) tg.MainButton.onClick(send);
+        if (tg.enableClosingConfirmation) tg.enableClosingConfirmation();
+    } else {
+        setStatus('Bu sahifa Telegram botidagi «📷 Skaner» tugmasi orqali ochilishi kerak.', true);
+    }
+    render();
+    startCamera();
+})();
+</script>
+</body>
+</html>
