@@ -4,7 +4,11 @@ Botdagi «🅿️ Sektorga qo‘yish» / Saralash / LOT oqimida VIN yig‘ish qa
 tugmasi shu sahifani ochadi. Telefonning orqa kamerasi bilan shtrix-kodlar (DataMatrix — UzAuto yorlig‘i,
 QR, Code128, Code39) uzluksiz o‘qiladi, VIN'lar ro‘yxatga qo‘shiladi (tebranish bilan), keraksizini ✕ bilan
 o‘chirish mumkin. **«📤 Yuborish (N)»** bosilganda VIN'lar botga qaytadi (`Telegram.WebApp.sendData`),
-bot ularni oddiy yozilgan VIN kabi tekshiradi (ombor geozonasi, takror, chegara) va darhol yuboradi.
+bot ularni oddiy yozilgan VIN kabi tekshiradi (ombor geozonasi, takror, chegara).
+**Sektorga qo‘yish / LOT:** skaner ombor tanlangandan keyin darhol chiqadi; «📤 Yuborish» dan keyin bot
+«N ta VIN qabul qilindi. Endi sektor raqamini yuboring» deb so‘raydi, sektor kiritilgach partiya shu sektor bilan
+yuboriladi. Sektor kutilayotganda skaner tugmasi yo‘q va yangi VIN qabul qilinmaydi; keyingi partiya uchun
+skaner yana chiqadi (sektor yana so‘raladi). **Saralash:** sektor va transport oldin, skaner VIN'larni darhol yuboradi.
 
 - Sahifa **serverga murojaat qilmaydi** — faqat statik fayl. Bot tokeni, parol va boshqa sirlar yo‘q.
 - Bir yuborishda ko‘pi bilan 185 ta VIN (Telegram `sendData` chegarasi — 4096 bayt, joylashuv bilan).
@@ -15,8 +19,8 @@ Bot manzilga tanlangan ombor zonasini qo‘shadi: `?w=<ombor>&lat=&lng=&r=<metr>
 Sahifa ochilganda GPS olinadi (Telegram `LocationManager`, bo‘lmasa brauzer `geolocation.watchPosition`) va holat ko‘rsatiladi:
 «📍 Joylashuv aniqlanmoqda…» / «✅ Ombor hududidasiz (N m)» / «❌ Ombor hududidan tashqaridasiz».
 
-- **`s=loc`** — joylashuv qadami (ombor tanlangandan keyin): kamera ochilmaydi, «✅ Joylashuvni tasdiqlash»
-  faqat hudud ichida faol → `{"t":"loc","loc":{…}}`. Bot sektor raqamini so‘raydi.
+- **`s=loc`** — joylashuv qadami (Saralash: ombor tanlangandan keyin; «📤 Yuborish» da joylashuv yo‘q bo‘lsa):
+  kamera ochilmaydi, «✅ Joylashuvni tasdiqlash» faqat hudud ichida faol → `{"t":"loc","loc":{…}}`.
 - **`s=scan`** — VIN yig‘ish: yangi VIN faqat yangi (≤ 2 daqiqa), aniq (≤ 200 m) va hudud ichidagi nuqta bo‘lsa qo‘shiladi.
   Hududdan tashqarida yangi VIN qo‘shilmaydi, lekin «📤 Yuborish (N)» ishlaydi →
   `{"t":"vins","v":[…],"loc":{lat,lng,acc,ts} /* oxirgi ICHKI nuqta */,"cur":{…} /* hozirgi, ixtiyoriy */}`.
