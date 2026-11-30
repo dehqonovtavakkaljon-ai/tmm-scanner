@@ -1,0 +1,661 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>TMM skaner</title>
+    <!-- SINOV versiyasi (webapp/scanner-test/). Sektor shu sahifada kiritiladi → kamera ochiladi → VIN o‘qilgach saqlanadi,
+         kamera yopiladi, sektor tozalanadi. «📤 Jo‘natish» — serverga HTTPS (api=…, Telegram initData imzosi bilan), sahifa YOPILMAYDI,
+         natija botga yoziladi. Faqat «✅ Tugatish» yopadi. Qo‘shimcha parametrlar: api=<server manzili>, sd=<sektor raqamlari soni>.
+         URL: ?w=<ombor>&lat=&lng=&r=<m>&s=scan|loc — ombor zonasi (bot qo‘shadi). Zona tekshiruvi bu yerda faqat ko‘rsatish uchun, qaror serverda. -->
+    <script src="https://telegram.org/js/telegram-web-app.js"></script>
+    <!-- Shtrix-kod kutubxonasi (DataMatrix, QR, Code128, Code39). Brauzerda BarcodeDetector bo‘lsa, avval o‘sha ishlatiladi. -->
+    <script src="https://cdn.jsdelivr.net/npm/zxing-wasm@2/dist/iife/reader/index.js"></script>
+    <style>
+        :root {
+            --bg: var(--tg-theme-bg-color, #ffffff);
+            --text: var(--tg-theme-text-color, #111111);
+            --hint: var(--tg-theme-hint-color, #8a8a8a);
+            --accent: var(--tg-theme-button-color, #2481cc);
+            --accent-text: var(--tg-theme-button-text-color, #ffffff);
+            --card: var(--tg-theme-secondary-bg-color, #f2f2f5);
+            --danger: var(--tg-theme-destructive-text-color, #d93025);
+        }
+        * { box-sizing: border-box; }
+        body { margin: 0; font-family: -apple-system, system-ui, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+        .camera { position: relative; width: 100%; aspect-ratio: 4 / 3; background: #000; overflow: hidden; }
+        video { width: 100%; height: 100%; object-fit: cover; display: block; }
+        .frame { position: absolute; inset: 18% 14%; border: 3px solid rgba(255, 255, 255, .85); border-radius: 14px; box-shadow: 0 0 0 999px rgba(0, 0, 0, .25); pointer-events: none; transition: border-color .15s; }
+        .frame.hit { border-color: #34c759; }
+        .status { padding: 10px 14px; font-size: 14px; color: var(--hint); min-height: 40px; }
+        .status.error { color: var(--danger); }
+        .geo { margin: 10px 10px 0; padding: 10px 12px; border-radius: 10px; background: var(--card); font-size: 14px; }
+        .geo.ok { background: #34c75922; }
+        .geo.bad { background: #d9302522; color: var(--danger); }
+        .geo button { margin-top: 8px; width: 100%; padding: 10px; border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-text); font-size: 14px; display: none; }
+        .loc-panel { display: none; padding: 16px 14px; font-size: 15px; line-height: 1.4; }
+        .list { list-style: none; margin: 0; padding: 0 10px 90px; }
+        .list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: var(--card); border-radius: 10px; padding: 10px 12px; margin-bottom: 6px; font: 600 15px ui-monospace, Menlo, monospace; letter-spacing: .5px; }
+        .list li.fresh { animation: flash .6s ease-out; }
+        @keyframes flash { from { background: #34c75955; } }
+        .list button { border: 0; background: transparent; color: var(--danger); font-size: 20px; line-height: 1; padding: 2px 6px; cursor: pointer; }
+        .empty { text-align: center; color: var(--hint); padding: 18px; font-size: 14px; }
+        .fallback { padding: 16px; display: none; }
+        .fallback textarea { width: 100%; min-height: 90px; font: 15px ui-monospace, Menlo, monospace; padding: 8px; border-radius: 10px; border: 1px solid var(--hint); background: var(--card); color: var(--text); }
+        .fallback button { margin-top: 8px; width: 100%; padding: 12px; border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-text); font-size: 15px; }
+        .sector { display: none; gap: 8px; padding: 10px 10px 0; }
+        .sector input { flex: 1; min-width: 0; font: 600 22px ui-monospace, Menlo, monospace; padding: 10px 12px; border-radius: 10px; border: 2px solid var(--accent); background: var(--card); color: var(--text); }
+        .sector button, .finish { border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-text); font-size: 15px; padding: 0 14px; }
+        .sector .cancel { background: var(--card); color: var(--text); }
+        .camera { display: none; }
+        .finish { display: none; width: calc(100% - 20px); margin: 4px 10px 24px; padding: 13px; font-weight: 600; }
+        .finish:disabled { opacity: .6; }
+        .torch { position: absolute; right: 10px; bottom: 10px; z-index: 2; display: none; border: 0; border-radius: 22px; padding: 10px 14px; font-size: 15px; background: rgba(0, 0, 0, .55); color: #fff; }
+        .torch.on { background: #ffd60a; color: #000; }
+        .sent { margin: 0 10px 8px; font-size: 13px; color: var(--hint); }
+    </style>
+</head>
+<body>
+<div class="geo" id="geo">📍 Joylashuv aniqlanmoqda…<button type="button" id="geoSettings">⚙️ Joylashuv ruxsatini yoqish</button></div>
+<div class="loc-panel" id="locPanel">
+    <b id="locTitle">Ombor hududida ekaningizni tasdiqlash</b>
+    <p>Telefon GPS i aniqlangach, pastdagi «✅ Joylashuvni tasdiqlash» tugmasini bosing.
+        Keyin skanerni qayta ochib, sektor va VIN'larni shu yerda kiritasiz.</p>
+</div>
+<form class="sector" id="sectorPanel" autocomplete="off">
+    <input id="sector" type="text" inputmode="numeric" pattern="[0-9]*" placeholder="Sektor raqami" />
+    <button type="submit" id="sectorGo">📷 Ochish</button>
+    <button type="button" class="cancel" id="sectorCancel" style="display:none">✕</button>
+</form>
+<div class="camera" id="camera">
+    <video id="video" playsinline muted></video>
+    <div class="frame" id="frame"></div>
+    <button type="button" class="torch" id="torch">🔦 Chiroq</button>
+</div>
+<div class="status" id="status">Sektor raqamini kiriting — kamera ochiladi.</div>
+<div class="fallback" id="fallback">
+    <p>Kamera ochilmadi. VIN ni qo‘lda kiriting (joriy sektorga saqlanadi).</p>
+    <textarea id="manual" placeholder="XWB…"></textarea>
+    <button type="button" id="manualAdd">Saqlash</button>
+</div>
+<ul class="list" id="list"></ul>
+<div class="empty" id="empty">Hali saqlangan VIN yo‘q.</div>
+<button type="button" class="finish" id="sendBtn">📤 Jo‘natish</button>
+<script>
+(function () {
+    'use strict';
+    var MAX_ITEMS = 500;               // serverdagi chegara bilan bir xil
+    var MAX_ACCURACY_M = 200;
+    var FRESH_MS = 2 * 60 * 1000;
+    var INSIDE_SEND_MAX_MS = 28 * 60 * 1000;
+    var VIN_RE = /(?:^|[^A-Z0-9])I?([A-HJ-NPR-Z0-9]{17})(?![A-Z0-9])/g;
+    var FORMATS_NATIVE = ['data_matrix', 'qr_code', 'code_128', 'code_39'];
+    var FORMATS_ZXING = ['DataMatrix', 'QRCode', 'Code128', 'Code39'];
+    var STORE_KEY = 'tmm-scanner-test-items';
+
+    var tg = window.Telegram && window.Telegram.WebApp;
+    var video = document.getElementById('video');
+    var frame = document.getElementById('frame');
+    var statusEl = document.getElementById('status');
+    var listEl = document.getElementById('list');
+    var emptyEl = document.getElementById('empty');
+    var sectorEl = document.getElementById('sector');
+    var cameraEl = document.getElementById('camera');
+    var canvas = document.createElement('canvas');
+    var ctx = canvas.getContext('2d', { willReadFrequently: true });
+    var detector = null;
+    var busy = false;
+    var scanning = false;     // kamera VIN o‘qiyaptimi
+    var looping = false;
+    var stream = null;
+    var currentSector = null; // kamera ochilgan sektor
+    var sending = false;
+    var items = loadItems();
+    var torchEl = document.getElementById('torch');
+    var torchWanted = false;  // foydalanuvchi chiroqni yoqqan — keyingi ochilishda ham yonadi  // [{s: sektor, v: VIN}] — eng yangisi boshida
+
+    var query = new URLSearchParams(window.location.search);
+    var LOC_ONLY = query.get('s') === 'loc';
+    var API = (query.get('api') || '').replace(/\/+$/, '');
+    var SECTOR_DIGITS = parseInt(query.get('sd'), 10) > 0 ? parseInt(query.get('sd'), 10) : 2;
+    var ZONE = (function () {
+        var lat = parseFloat(query.get('lat')), lng = parseFloat(query.get('lng')), r = parseFloat(query.get('r'));
+        if (!isFinite(lat) || !isFinite(lng) || !(r > 0)) return null;
+        return { name: query.get('w') || 'Ombor', lat: lat, lng: lng, r: r };
+    })();
+    var geoEl = document.getElementById('geo');
+    var geoSettings = document.getElementById('geoSettings');
+    var fix = null;
+    var lastInside = null;
+    var geoError = null;
+    var geoStarted = false;
+    var lastBlockedAt = 0;
+
+    function loadItems() {
+        try {
+            var saved = JSON.parse(localStorage.getItem(STORE_KEY) || '[]');
+            return Array.isArray(saved) ? saved.filter(function (x) { return x && x.s != null && x.v; }) : [];
+        } catch (e) { return []; }
+    }
+
+    function saveItems() {
+        try { localStorage.setItem(STORE_KEY, JSON.stringify(items)); } catch (e) { /* xotira ixtiyoriy */ }
+    }
+
+    function setStatus(text, isError) {
+        statusEl.textContent = text;
+        statusEl.className = 'status' + (isError ? ' error' : '');
+    }
+
+    function extractVins(text) {
+        var found = [];
+        var upper = String(text || '').toUpperCase();
+        var m;
+        VIN_RE.lastIndex = 0;
+        while ((m = VIN_RE.exec(upper)) !== null) {
+            if (/[0-9]/.test(m[1]) && found.indexOf(m[1]) < 0) found.push(m[1]);
+        }
+        return found;
+    }
+
+    function haptic(type) {
+        try {
+            if (tg && tg.HapticFeedback) tg.HapticFeedback.notificationOccurred(type);
+            else if (navigator.vibrate) navigator.vibrate(type === 'success' ? 60 : [30, 40, 30]);
+        } catch (e) { /* tebranish ixtiyoriy */ }
+    }
+
+    function hasVin(vin) {
+        return items.some(function (x) { return x.v === vin; });
+    }
+
+    function render(freshVin) {
+        listEl.innerHTML = '';
+        items.forEach(function (item, index) {
+            var li = document.createElement('li');
+            if (item.v === freshVin) li.className = 'fresh';
+            var label = document.createElement('span');
+            label.textContent = (items.length - index) + '. S' + item.s + ' · ' + item.v;
+            var remove = document.createElement('button');
+            remove.type = 'button';
+            remove.setAttribute('aria-label', "O‘chirish");
+            remove.textContent = '✕';
+            remove.addEventListener('click', function () {
+                if (sending) return;
+                items.splice(items.indexOf(item), 1);
+                saveItems();
+                render();
+            });
+            li.appendChild(label);
+            li.appendChild(remove);
+            listEl.appendChild(li);
+        });
+        emptyEl.style.display = items.length ? 'none' : 'block';
+        updateMainButton();
+    }
+
+    function updateMainButton() {
+        if (!tg) return;
+        if (LOC_ONLY) {
+            var state = geoState();
+            if (geoError) { tg.MainButton.hide(); return; }
+            if (canConfirm()) {
+                tg.MainButton.setText('✅ Joylashuvni tasdiqlash');
+                tg.MainButton.enable();
+            } else {
+                tg.MainButton.setText(state === 'outside' ? 'Ombor hududidan tashqarida' : '📍 Joylashuv aniqlanmoqda…');
+                tg.MainButton.disable();
+            }
+            tg.MainButton.show();
+            return;
+        }
+        // Pastdagi asosiy tugma — «✅ Tugatish»; «📤 Jo‘natish» — sahifadagi tugma (ro‘yxat ostida)
+        var sendBtn = document.getElementById('sendBtn');
+        sendBtn.style.display = items.length ? 'block' : 'none';
+        sendBtn.textContent = sending ? '⏳ Jo‘natilmoqda…' : '📤 Jo‘natish (' + items.length + ')';
+        sendBtn.disabled = sending;
+        tg.MainButton.setText('✅ Tugatish');
+        tg.MainButton.enable();
+        tg.MainButton.show();
+    }
+
+    // ---------------------------------------------------------------- sektor → kamera → VIN
+
+    function normalizeSector(text) {
+        var value = String(text || '').trim();
+        return value.length >= 1 && value.length <= SECTOR_DIGITS && /^[0-9]+$/.test(value) ? value : null;
+    }
+
+    function openSector() {
+        var sector = normalizeSector(sectorEl.value);
+        if (sector === null) {
+            setStatus('Sektor 0–' + (SECTOR_DIGITS === 2 ? '99' : '9999') + ' oralig‘idagi son bo‘lsin.', true);
+            haptic('error');
+            return;
+        }
+        if (items.length >= MAX_ITEMS) {
+            setStatus('Chegara: ' + MAX_ITEMS + ' ta VIN. Avval jo‘nating.', true);
+            return;
+        }
+        currentSector = sector;
+        sectorEl.blur();
+        sectorEl.disabled = true;
+        document.getElementById('sectorGo').style.display = 'none';
+        document.getElementById('sectorCancel').style.display = 'block';
+        startCamera();
+    }
+
+    // ---------------------------------------------------------------- chiroq (torch)
+
+    function videoTrack() {
+        return stream && stream.getVideoTracks ? stream.getVideoTracks()[0] : null;
+    }
+
+    function torchSupported() {
+        var track = videoTrack();
+        try {
+            return !!(track && track.getCapabilities && track.getCapabilities().torch);
+        } catch (e) { return false; }
+    }
+
+    function setTorch(on) {
+        var track = videoTrack();
+        if (!track) return Promise.resolve(false);
+        return track.applyConstraints({ advanced: [{ torch: on }] }).then(function () {
+            torchEl.classList.toggle('on', on);
+            torchEl.textContent = on ? '🔦 O‘chirish' : '🔦 Chiroq';
+            return true;
+        }).catch(function () {
+            setStatus('Chiroqni yoqib bo‘lmadi (telefon yoki brauzer qo‘llamaydi).', true);
+            return false;
+        });
+    }
+
+    function setupTorch() {
+        if (!torchSupported()) { torchEl.style.display = 'none'; return; }
+        torchEl.style.display = 'block';
+        if (torchWanted) setTorch(true);
+    }
+
+    torchEl.addEventListener('click', function () {
+        torchWanted = !torchEl.classList.contains('on');
+        setTorch(torchWanted);
+    });
+
+    /** Kamera yopiladi, sektor tozalanadi — keyingi sektor kutiladi */
+    function closeSector() {
+        scanning = false;
+        currentSector = null;
+        if (stream) {
+            stream.getTracks().forEach(function (t) { t.stop(); });
+            stream = null;
+        }
+        video.srcObject = null;
+        torchEl.style.display = 'none';
+        torchEl.classList.remove('on');
+        torchEl.textContent = '🔦 Chiroq';
+        cameraEl.style.display = 'none';
+        document.getElementById('fallback').style.display = 'none';
+        sectorEl.disabled = false;
+        sectorEl.value = '';
+        document.getElementById('sectorGo').style.display = 'block';
+        document.getElementById('sectorCancel').style.display = 'none';
+    }
+
+    function addFromText(text) {
+        if (currentSector === null) return;
+        var found = extractVins(text);
+        if (!found.length) return;
+        var vin = found[0];
+        if (hasVin(vin)) {
+            if (Date.now() - lastBlockedAt > 1500) {
+                lastBlockedAt = Date.now();
+                setStatus('⚠️ ' + vin + ' avval saqlangan. Boshqa VIN ni skanerlang yoki ✕ bilan yoping.', true);
+                haptic('warning');
+            }
+            return;
+        }
+        if (!canAddVins()) {
+            setStatus(blockedText(), true);
+            if (Date.now() - lastBlockedAt > 1500) {
+                lastBlockedAt = Date.now();
+                haptic('error');
+            }
+            return;
+        }
+        var sector = currentSector;
+        items.unshift({ s: sector, v: vin });
+        saveItems();
+        haptic('success');
+        closeSector();
+        setStatus('✅ ' + vin + ' → sektor ' + sector + ' saqlandi. Keyingi sektorni kiriting.');
+        render(vin);
+        setTimeout(function () { sectorEl.focus(); }, 50);
+    }
+
+    function packFix(f) {
+        return { lat: Math.round(f.lat * 1e6) / 1e6, lng: Math.round(f.lng * 1e6) / 1e6, acc: Math.max(1, Math.round(f.acc)), ts: Math.round(f.ts) };
+    }
+
+    function send() {
+        if (!tg) return;
+        if (LOC_ONLY) {
+            if (!canConfirm()) return;
+            tg.sendData(JSON.stringify({ t: 'loc', loc: packFix(fix) })); // joylashuv qadami: eski tartib (bot sektor so‘raydi)
+            return;
+        }
+        if (!items.length || sending) return;
+        if (!API) {
+            setStatus('Server manzili (api) berilmagan — bot sozlamasida TELEGRAM_SCANNER_API_URL ni to‘ldiring.', true);
+            return;
+        }
+        var batch = items.slice().reverse();
+        var body = { initData: tg.initData || '', items: batch };
+        var loc = ZONE
+            ? (lastInside && Date.now() - lastInside.ts <= INSIDE_SEND_MAX_MS ? lastInside : null)
+            : (fix && fix.acc <= MAX_ACCURACY_M ? fix : null);
+        if (loc) body.loc = packFix(loc);
+        sending = true;
+        updateMainButton();
+        setStatus('⏳ Serverga jo‘natilmoqda…');
+        // text/plain — brauzer oldindan (preflight) so‘rov yubormaydi
+        fetch(API + '/api/telegram/webapp/scans', {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+            body: JSON.stringify(body)
+        }).then(function (r) {
+            return r.json().catch(function () { return { success: false, message: 'HTTP ' + r.status }; });
+        }).then(function (res) {
+            if (!res || !res.success) throw new Error(res && res.message ? res.message : 'Server xatosi');
+            var okSectors = {};
+            var failed = [];
+            (res.sectors || []).forEach(function (x) { if (x.ok) okSectors[x.s] = true; else failed.push('S' + x.s); });
+            // Qabul qilinganlar ro‘yxatdan olinadi, qolganlari qayta jo‘natish uchun qoladi
+            var before = items.length;
+            items = items.filter(function (x) {
+                var sent = batch.indexOf(x) >= 0;
+                return !(sent && okSectors[normalizeSector(x.s) || x.s]);
+            });
+            saveItems();
+            var sentCount = before - items.length;
+            haptic(failed.length ? 'warning' : 'success');
+            setStatus((sentCount ? '✅ ' + sentCount + ' ta VIN jo‘natildi, natija botda. ' : '') +
+                (failed.length ? '⚠️ Qabul qilinmadi: ' + failed.join(', ') + ' — sababi botda.' : 'Keyingi sektorni kiriting.'), failed.length > 0);
+        }).catch(function (e) {
+            haptic('error');
+            setStatus('❗ Jo‘natilmadi: ' + (e && e.message ? e.message : e) + '. VIN\'lar saqlanib qoldi — qayta urinib ko‘ring.', true);
+        }).then(function () {
+            sending = false;
+            render();
+        });
+    }
+
+    function finish() {
+        if (!tg) return;
+        if (items.length) {
+            tg.showConfirm(items.length + ' ta VIN jo‘natilmagan (keyingi ochilishda saqlanib turadi). Skaner yopilsinmi?', function (yes) {
+                if (yes) tg.close();
+            });
+        } else {
+            tg.close();
+        }
+    }
+
+    // ---------------------------------------------------------------- joylashuv (GPS)
+
+    function distanceMeters(lat1, lon1, lat2, lon2) {
+        var toRad = Math.PI / 180;
+        var dLat = (lat2 - lat1) * toRad, dLon = (lon2 - lon1) * toRad;
+        var a = Math.pow(Math.sin(dLat / 2), 2) + Math.cos(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.pow(Math.sin(dLon / 2), 2);
+        return 2 * 6371000 * Math.asin(Math.sqrt(Math.min(1, Math.max(0, a))));
+    }
+
+    function fresh(f) { return !!f && Date.now() - f.ts <= FRESH_MS; }
+    function distanceOf(f) { return ZONE ? Math.round(distanceMeters(ZONE.lat, ZONE.lng, f.lat, f.lng)) : null; }
+
+    /** 'pending' | 'weak' | 'inside' | 'outside' | 'nozone' | 'denied' | 'unavailable' */
+    function geoState() {
+        if (!fresh(fix)) return geoError || 'pending';
+        if (!(fix.acc <= MAX_ACCURACY_M)) return 'weak';
+        if (!ZONE) return 'nozone';
+        return distanceOf(fix) <= ZONE.r ? 'inside' : 'outside';
+    }
+
+    /**
+     * Yangi VIN qo‘shish: hozirgi aniq nuqta ombor hududida bo‘lsa. Joylashuvga ruxsat yo‘q / GPS ishlamasa — qo‘shiladi,
+     * server botdagi (jonli) joylashuv bo‘yicha tekshiradi. Zona noma’lum bo‘lsa — server hal qiladi.
+     */
+    function canAddVins() {
+        var state = geoState();
+        return state === 'inside' || state === 'nozone' || state === 'denied' || state === 'unavailable';
+    }
+
+    function canConfirm() {
+        var state = geoState();
+        return state === 'inside' || state === 'nozone';
+    }
+
+    function blockedText() {
+        var state = geoState();
+        if (state === 'outside') return '❌ Ombor hududidan tashqaridasiz — yangi VIN qo‘shilmaydi.' + (items.length ? ' Saqlanganlarni jo‘natishingiz mumkin.' : '');
+        if (state === 'weak') return '📍 GPS aniqligi past — yangi VIN qo‘shilmaydi. Ochiq joyga chiqing.';
+        return '📍 Joylashuv aniqlanmoqda… VIN qo‘shish uchun kuting.';
+    }
+
+    function renderGeo() {
+        var state = geoState();
+        var text, cls = '';
+        var where = ZONE ? '«' + ZONE.name + '»' : 'ombor';
+        switch (state) {
+            case 'inside':
+                text = '✅ Ombor hududidasiz (' + distanceOf(fix) + ' m, ±' + Math.round(fix.acc) + ' m)'; cls = 'ok'; break;
+            case 'outside':
+                text = '❌ Ombor hududidan tashqaridasiz: ' + where + ' dan ' + distanceOf(fix) + ' m (ruxsat ' + ZONE.r + ' m)' +
+                    (LOC_ONLY ? '' : ' — yangi VIN qo‘shilmaydi'); cls = 'bad'; break;
+            case 'weak':
+                text = '📍 GPS aniqligi past (±' + Math.round(fix.acc) + ' m). Ochiq joyga chiqing, kuting…'; cls = 'bad'; break;
+            case 'nozone':
+                text = '📍 Joylashuv aniqlandi (±' + Math.round(fix.acc) + ' m). Ombor hududini bot tekshiradi.'; cls = 'ok'; break;
+            case 'denied':
+                text = '❌ Joylashuvga ruxsat berilmadi. Ruxsatni yoqing yoki botda «📍 Joylashuvni yuborish» / jonli joylashuvni ulashing.'; cls = 'bad'; break;
+            case 'unavailable':
+                text = '❌ Joylashuvni aniqlab bo‘lmadi. Botda «📍 Joylashuvni yuborish» yoki jonli joylashuvni ulashing.'; cls = 'bad'; break;
+            default:
+                text = '📍 Joylashuv aniqlanmoqda…';
+        }
+        geoEl.firstChild.nodeValue = text;
+        geoEl.className = 'geo' + (cls ? ' ' + cls : '');
+        var lm = tg && tg.LocationManager;
+        geoSettings.style.display = state === 'denied' && lm && lm.isInited ? 'block' : 'none';
+        updateMainButton();
+    }
+
+    function onFix(lat, lng, acc, ts) {
+        if (!isFinite(lat) || !isFinite(lng)) return;
+        geoError = null;
+        fix = { lat: lat, lng: lng, acc: isFinite(acc) && acc > 0 ? acc : 9999, ts: ts || Date.now() };
+        if (ZONE && fix.acc <= MAX_ACCURACY_M && distanceOf(fix) <= ZONE.r) lastInside = fix;
+        renderGeo();
+    }
+
+    function onGeoError(kind) {
+        if (fresh(fix)) return; // vaqtinchalik xato — oxirgi nuqta hali yangi
+        geoError = kind;
+        renderGeo();
+    }
+
+    function startBrowserGeo() {
+        if (geoStarted) return;
+        geoStarted = true;
+        if (!navigator.geolocation) { onGeoError('unavailable'); return; }
+        navigator.geolocation.watchPosition(function (pos) {
+            onFix(pos.coords.latitude, pos.coords.longitude, pos.coords.accuracy, pos.timestamp || Date.now());
+        }, function (e) {
+            onGeoError(e && e.code === 1 ? 'denied' : 'unavailable');
+        }, { enableHighAccuracy: true, maximumAge: 10000, timeout: 30000 });
+    }
+
+    /** Telegram LocationManager (Bot API 8.0+): ruxsat Telegram ichida so‘raladi; bo‘lmasa — brauzer geolokatsiyasi */
+    function startGeo() {
+        var lm = tg && tg.LocationManager;
+        if (!lm || !(tg.isVersionAtLeast && tg.isVersionAtLeast('8.0'))) { startBrowserGeo(); return; }
+        var fallback = setTimeout(startBrowserGeo, 4000); // init javob bermasa
+        lm.init(function () {
+            if (geoStarted) return;
+            clearTimeout(fallback);
+            if (!lm.isLocationAvailable) { startBrowserGeo(); return; }
+            geoStarted = true;
+            (function poll() {
+                lm.getLocation(function (data) {
+                    if (data) {
+                        onFix(data.latitude, data.longitude, data.horizontal_accuracy, Date.now());
+                    } else if (lm.isAccessRequested && !lm.isAccessGranted) {
+                        onGeoError('denied');
+                    } else {
+                        onGeoError('unavailable');
+                    }
+                    setTimeout(poll, data ? 8000 : 15000);
+                });
+            })();
+        });
+    }
+
+    geoSettings.addEventListener('click', function () {
+        var lm = tg && tg.LocationManager;
+        if (lm && lm.openSettings) lm.openSettings();
+    });
+
+    // ---------------------------------------------------------------- dekoderlar
+
+    function setupNativeDetector() {
+        if (!('BarcodeDetector' in window)) return Promise.resolve(null);
+        return window.BarcodeDetector.getSupportedFormats().then(function (supported) {
+            var formats = FORMATS_NATIVE.filter(function (f) { return supported.indexOf(f) >= 0; });
+            // DataMatrix bo‘lmasa (UzAuto yorlig‘i) — zxing-wasm ishonchliroq
+            if (formats.indexOf('data_matrix') < 0) return null;
+            return new window.BarcodeDetector({ formats: formats });
+        }).catch(function () { return null; });
+    }
+
+    function zxingRead(imageData) {
+        var lib = window.ZXingWASM;
+        if (!lib) return Promise.reject(new Error('Shtrix-kod kutubxonasi yuklanmadi'));
+        var options = { formats: FORMATS_ZXING, tryHarder: true, maxNumberOfSymbols: 4 };
+        var fn = lib.readBarcodes || lib.readBarcodesFromImageData;
+        return fn(imageData, options).then(function (results) {
+            return (results || []).map(function (r) { return r.text; });
+        });
+    }
+
+    function scanFrame() {
+        if (!scanning || busy || video.readyState < 2 || !video.videoWidth) return Promise.resolve();
+        busy = true;
+        var job;
+        if (detector) {
+            job = detector.detect(video).then(function (codes) {
+                return codes.map(function (c) { return c.rawValue; });
+            });
+        } else {
+            // Kadr markaziy qismi (ramka) — tezroq va aniqroq
+            var w = video.videoWidth, h = video.videoHeight;
+            var cw = Math.round(w * 0.8), ch = Math.round(h * 0.8);
+            canvas.width = cw;
+            canvas.height = ch;
+            ctx.drawImage(video, (w - cw) / 2, (h - ch) / 2, cw, ch, 0, 0, cw, ch);
+            job = zxingRead(ctx.getImageData(0, 0, cw, ch));
+        }
+        return job.then(function (texts) {
+            texts.forEach(addFromText);
+        }).catch(function (e) {
+            setStatus(e.message || String(e), true);
+        }).then(function () { busy = false; });
+    }
+
+    function loop() {
+        if (!scanning) { looping = false; return; }
+        scanFrame().then(function () { setTimeout(loop, detector ? 120 : 250); });
+    }
+
+    function showFallback(message) {
+        setStatus(message, true);
+        cameraEl.style.display = 'none';
+        document.getElementById('fallback').style.display = 'block';
+    }
+
+    function startCamera() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+            showFallback('Bu qurilmada kamera mavjud emas yoki ruxsat berilmagan.');
+            return;
+        }
+        cameraEl.style.display = 'block';
+        setStatus('Sektor ' + currentSector + ': kamera ochilmoqda…');
+        navigator.mediaDevices.getUserMedia({
+            audio: false,
+            video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+        }).then(function (s) {
+            if (currentSector === null) { s.getTracks().forEach(function (t) { t.stop(); }); return null; }
+            stream = s;
+            video.srcObject = s;
+            return video.play().then(function () { return detector || setupNativeDetector(); });
+        }).then(function (native) {
+            if (currentSector === null) return;
+            detector = native;
+            scanning = true;
+            setupTorch();
+            setStatus('Sektor ' + currentSector + ': kamerani VIN shtrix-kodiga qarating.');
+            if (!looping) { looping = true; loop(); }
+        }).catch(function (e) {
+            var denied = e && (e.name === 'NotAllowedError' || e.name === 'SecurityError');
+            showFallback(denied
+                ? 'Kameraga ruxsat berilmadi. Telegram/telefon sozlamalarida kamera ruxsatini yoqing yoki VIN ni qo‘lda kiriting.'
+                : 'Kamerani ochib bo‘lmadi: ' + (e && e.message ? e.message : e));
+        });
+    }
+
+    document.getElementById('manualAdd').addEventListener('click', function () {
+        var area = document.getElementById('manual');
+        if (!extractVins(area.value).length) { setStatus('Matnda VIN topilmadi (17 belgi).', true); return; }
+        addFromText(area.value);
+        area.value = '';
+    });
+    document.getElementById('sectorPanel').addEventListener('submit', function (e) {
+        e.preventDefault();
+        openSector();
+    });
+    document.getElementById('sectorCancel').addEventListener('click', function () {
+        closeSector();
+        setStatus('Kamera yopildi. Sektor raqamini kiriting.');
+        sectorEl.focus();
+    });
+    document.getElementById('sendBtn').addEventListener('click', send);
+
+    if (tg) {
+        tg.ready();
+        tg.expand();
+        if (tg.MainButton) tg.MainButton.onClick(function () { if (LOC_ONLY) send(); else finish(); });
+        if (!LOC_ONLY && tg.enableClosingConfirmation) tg.enableClosingConfirmation();
+    } else {
+        setStatus('Bu sahifa Telegram botidagi «📷 Skaner» tugmasi orqali ochilishi kerak.', true);
+    }
+    if (LOC_ONLY) {
+        cameraEl.style.display = 'none';
+        listEl.style.display = 'none';
+        emptyEl.style.display = 'none';
+        statusEl.style.display = 'none';
+        document.getElementById('sendBtn').style.display = 'none';
+        document.getElementById('locPanel').style.display = 'block';
+        if (ZONE) document.getElementById('locTitle').textContent = '«' + ZONE.name + '» ombori hududida ekaningizni tasdiqlash';
+        updateMainButton();
+    } else {
+        document.getElementById('sectorPanel').style.display = 'flex';
+        sectorEl.maxLength = SECTOR_DIGITS;
+        render();
+        if (items.length) setStatus(items.length + ' ta VIN avvalgi ochilishdan saqlangan. Jo‘nating yoki sektor kiriting.');
+        setTimeout(function () { sectorEl.focus(); }, 300);
+    }
+    startGeo();
+    setInterval(renderGeo, 5000);
+})();
+</script>
+</body>
+</html>
