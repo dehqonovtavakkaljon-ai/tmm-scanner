@@ -48,7 +48,8 @@
         .sector button, .finish { border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-text); font-size: 15px; padding: 0 14px; }
         .sector .cancel { background: var(--card); color: var(--text); }
         .camera { display: none; }
-        .finish { display: block; width: calc(100% - 20px); margin: 4px 10px 24px; padding: 13px; background: var(--card); color: var(--danger); font-weight: 600; }
+        .finish { display: none; width: calc(100% - 20px); margin: 4px 10px 24px; padding: 13px; font-weight: 600; }
+        .finish:disabled { opacity: .6; }
         .torch { position: absolute; right: 10px; bottom: 10px; z-index: 2; display: none; border: 0; border-radius: 22px; padding: 10px 14px; font-size: 15px; background: rgba(0, 0, 0, .55); color: #fff; }
         .torch.on { background: #ffd60a; color: #000; }
         .sent { margin: 0 10px 8px; font-size: 13px; color: var(--hint); }
@@ -79,7 +80,7 @@
 </div>
 <ul class="list" id="list"></ul>
 <div class="empty" id="empty">Hali saqlangan VIN yo‘q.</div>
-<button type="button" class="finish" id="finish">✅ Tugatish (skanerni yopish)</button>
+<button type="button" class="finish" id="sendBtn">📤 Jo‘natish</button>
 <script>
 (function () {
     'use strict';
@@ -208,13 +209,14 @@
             tg.MainButton.show();
             return;
         }
-        if (items.length) {
-            tg.MainButton.setText(sending ? '⏳ Jo‘natilmoqda…' : '📤 Jo‘natish (' + items.length + ')');
-            if (sending) tg.MainButton.disable(); else tg.MainButton.enable();
-            tg.MainButton.show();
-        } else {
-            tg.MainButton.hide();
-        }
+        // Pastdagi asosiy tugma — «✅ Tugatish»; «📤 Jo‘natish» — sahifadagi tugma (ro‘yxat ostida)
+        var sendBtn = document.getElementById('sendBtn');
+        sendBtn.style.display = items.length ? 'block' : 'none';
+        sendBtn.textContent = sending ? '⏳ Jo‘natilmoqda…' : '📤 Jo‘natish (' + items.length + ')';
+        sendBtn.disabled = sending;
+        tg.MainButton.setText('✅ Tugatish');
+        tg.MainButton.enable();
+        tg.MainButton.show();
     }
 
     // ---------------------------------------------------------------- sektor → kamera → VIN
@@ -625,12 +627,12 @@
         setStatus('Kamera yopildi. Sektor raqamini kiriting.');
         sectorEl.focus();
     });
-    document.getElementById('finish').addEventListener('click', finish);
+    document.getElementById('sendBtn').addEventListener('click', send);
 
     if (tg) {
         tg.ready();
         tg.expand();
-        if (tg.MainButton) tg.MainButton.onClick(send);
+        if (tg.MainButton) tg.MainButton.onClick(function () { if (LOC_ONLY) send(); else finish(); });
         if (!LOC_ONLY && tg.enableClosingConfirmation) tg.enableClosingConfirmation();
     } else {
         setStatus('Bu sahifa Telegram botidagi «📷 Skaner» tugmasi orqali ochilishi kerak.', true);
@@ -640,7 +642,7 @@
         listEl.style.display = 'none';
         emptyEl.style.display = 'none';
         statusEl.style.display = 'none';
-        document.getElementById('finish').style.display = 'none';
+        document.getElementById('sendBtn').style.display = 'none';
         document.getElementById('locPanel').style.display = 'block';
         if (ZONE) document.getElementById('locTitle').textContent = '«' + ZONE.name + '» ombori hududida ekaningizni tasdiqlash';
         updateMainButton();
