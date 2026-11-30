@@ -345,15 +345,25 @@
             return;
         }
         if (!items.length || sending) return;
-        if (!API) {
-            setStatus('Server manzili (api) berilmagan — bot sozlamasida TELEGRAM_SCANNER_API_URL ni to‘ldiring.', true);
-            return;
-        }
         var batch = items.slice().reverse();
-        var body = { initData: tg.initData || '', items: batch };
         var loc = ZONE
             ? (lastInside && Date.now() - lastInside.ts <= INSIDE_SEND_MAX_MS ? lastInside : null)
             : (fix && fix.acc <= MAX_ACCURACY_M ? fix : null);
+        if (!API) {
+            // Server HTTPS manzili yo‘q — Telegram sendData orqali (Telegram sahifani yopadi). Natija botda.
+            var multi = { t: 'multi', i: batch.map(function (x) { return [x.s, x.v]; }) };
+            if (loc) multi.loc = packFix(loc);
+            var payload = JSON.stringify(multi);
+            if (new TextEncoder().encode(payload).length > 4096) {
+                setStatus('Bir jo‘natishda juda ko‘p VIN (Telegram chegarasi ~120 ta). Bir qismini ✕ bilan olib, qayta jo‘nating.', true);
+                return;
+            }
+            items = [];
+            saveItems();
+            tg.sendData(payload);
+            return;
+        }
+        var body = { initData: tg.initData || '', items: batch };
         if (loc) body.loc = packFix(loc);
         sending = true;
         updateMainButton();
