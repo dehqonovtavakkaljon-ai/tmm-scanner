@@ -49,6 +49,8 @@
         .sector .cancel { background: var(--card); color: var(--text); }
         .camera { display: none; }
         .finish { display: block; width: calc(100% - 20px); margin: 4px 10px 24px; padding: 13px; background: var(--card); color: var(--danger); font-weight: 600; }
+        .torch { position: absolute; right: 10px; bottom: 10px; z-index: 2; display: none; border: 0; border-radius: 22px; padding: 10px 14px; font-size: 15px; background: rgba(0, 0, 0, .55); color: #fff; }
+        .torch.on { background: #ffd60a; color: #000; }
         .sent { margin: 0 10px 8px; font-size: 13px; color: var(--hint); }
     </style>
 </head>
@@ -67,6 +69,7 @@
 <div class="camera" id="camera">
     <video id="video" playsinline muted></video>
     <div class="frame" id="frame"></div>
+    <button type="button" class="torch" id="torch">🔦 Chiroq</button>
 </div>
 <div class="status" id="status">Sektor raqamini kiriting — kamera ochiladi.</div>
 <div class="fallback" id="fallback">
@@ -106,7 +109,9 @@
     var stream = null;
     var currentSector = null; // kamera ochilgan sektor
     var sending = false;
-    var items = loadItems();  // [{s: sektor, v: VIN}] — eng yangisi boshida
+    var items = loadItems();
+    var torchEl = document.getElementById('torch');
+    var torchWanted = false;  // foydalanuvchi chiroqni yoqqan — keyingi ochilishda ham yonadi  // [{s: sektor, v: VIN}] — eng yangisi boshida
 
     var query = new URLSearchParams(window.location.search);
     var LOC_ONLY = query.get('s') === 'loc';
@@ -238,6 +243,43 @@
         startCamera();
     }
 
+    // ---------------------------------------------------------------- chiroq (torch)
+
+    function videoTrack() {
+        return stream && stream.getVideoTracks ? stream.getVideoTracks()[0] : null;
+    }
+
+    function torchSupported() {
+        var track = videoTrack();
+        try {
+            return !!(track && track.getCapabilities && track.getCapabilities().torch);
+        } catch (e) { return false; }
+    }
+
+    function setTorch(on) {
+        var track = videoTrack();
+        if (!track) return Promise.resolve(false);
+        return track.applyConstraints({ advanced: [{ torch: on }] }).then(function () {
+            torchEl.classList.toggle('on', on);
+            torchEl.textContent = on ? '🔦 O‘chirish' : '🔦 Chiroq';
+            return true;
+        }).catch(function () {
+            setStatus('Chiroqni yoqib bo‘lmadi (telefon yoki brauzer qo‘llamaydi).', true);
+            return false;
+        });
+    }
+
+    function setupTorch() {
+        if (!torchSupported()) { torchEl.style.display = 'none'; return; }
+        torchEl.style.display = 'block';
+        if (torchWanted) setTorch(true);
+    }
+
+    torchEl.addEventListener('click', function () {
+        torchWanted = !torchEl.classList.contains('on');
+        setTorch(torchWanted);
+    });
+
     /** Kamera yopiladi, sektor tozalanadi — keyingi sektor kutiladi */
     function closeSector() {
         scanning = false;
@@ -247,6 +289,9 @@
             stream = null;
         }
         video.srcObject = null;
+        torchEl.style.display = 'none';
+        torchEl.classList.remove('on');
+        torchEl.textContent = '🔦 Chiroq';
         cameraEl.style.display = 'none';
         document.getElementById('fallback').style.display = 'none';
         sectorEl.disabled = false;
@@ -554,6 +599,7 @@
             if (currentSector === null) return;
             detector = native;
             scanning = true;
+            setupTorch();
             setStatus('Sektor ' + currentSector + ': kamerani VIN shtrix-kodiga qarating.');
             if (!looping) { looping = true; loop(); }
         }).catch(function (e) {
