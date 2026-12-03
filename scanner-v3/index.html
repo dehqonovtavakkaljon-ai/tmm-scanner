@@ -146,6 +146,7 @@
     var LOC_ONLY = query.get('s') === 'loc';
     var API = (query.get('api') || '').replace(/\/+$/, '');
     var SECTOR_DIGITS = parseInt(query.get('sd'), 10) > 0 ? parseInt(query.get('sd'), 10) : 2;
+    var MANUAL_ENABLED = query.get('man') !== '0';    // server TELEGRAM_SCANNER_MANUAL=false bo‘lsa — man=0, qo‘lda kiritish yo‘q
     var ZONE = (function () {
         var lat = parseFloat(query.get('lat')), lng = parseFloat(query.get('lng')), r = parseFloat(query.get('r'));
         if (!isFinite(lat) || !isFinite(lng) || !(r > 0)) return null;
@@ -440,7 +441,7 @@
     }
 
     function submitManual() {
-        if (lookingUp) return;
+        if (lookingUp || !MANUAL_ENABLED) return;
         var value = String(manualEl.value || '').replace(/\s+/g, '').toUpperCase();
         var sector = manualSector();
         if (sector === null) {
@@ -749,9 +750,9 @@
     }
 
     function showFallback(message) {
-        setStatus(message, true);
+        setStatus(MANUAL_ENABLED ? message : message.replace(/ yoki VIN ni qo‘lda kiriting\.?/, '.'), true);
         cameraEl.style.display = 'none';
-        document.getElementById('fallback').style.display = 'block';
+        if (MANUAL_ENABLED) document.getElementById('fallback').style.display = 'block';
     }
 
     function startCamera() {
@@ -821,7 +822,7 @@
     } else {
         document.getElementById('sectorPanel').style.display = 'flex';
         document.getElementById('keepRow').style.display = 'flex';
-        document.getElementById('manualRow').style.display = 'flex';
+        document.getElementById('manualRow').style.display = MANUAL_ENABLED ? 'flex' : 'none';
         sectorEl.maxLength = SECTOR_DIGITS;
         try { keepEl.checked = localStorage.getItem(KEEP_KEY) === '1'; } catch (e) { /* xotira ixtiyoriy */ }
         if (keepSector() && savedSector() !== null) sectorEl.value = savedSector();
