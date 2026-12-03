@@ -89,11 +89,11 @@
 <div class="status" id="status">Sektor raqamini kiriting — kamera ochiladi.</div>
 <form class="manual-row" id="manualRow" autocomplete="off">
     <input id="manual" type="text" maxlength="17" autocapitalize="characters" autocorrect="off" spellcheck="false" enterkeyhint="done"
-           placeholder="✍️ VIN oxiri (8) yoki 17 belgi" />
+           placeholder="✍️ VIN oxiri (8), PVI (9) yoki 17" />
     <button type="submit" id="manualAdd">✓</button>
 </form>
 <div class="fallback" id="fallback">
-    <p>Kamera ochilmadi. VIN ni yuqoridagi maydonga qo‘lda kiriting (oxirgi 8 belgi yoki to‘liq 17 belgi).</p>
+    <p>Kamera ochilmadi. VIN ni yuqoridagi maydonga qo‘lda kiriting (oxirgi 8 belgi, PVI 9 raqam yoki to‘liq 17 belgi).</p>
 </div>
 <ul class="list" id="list"></ul>
 <div class="empty" id="empty">Hali saqlangan VIN yo‘q.</div>
@@ -111,8 +111,9 @@
     var STORE_KEY = 'tmm-scanner-test-items';
     var KEEP_KEY = 'tmm-scanner-test-keep-sector';   // «📌 Sektorni eslab qolish» belgisi
     var SECTOR_KEY = 'tmm-scanner-test-sector';      // eslab qolingan sektor
-    // Qo‘lda: oxirgi 8 belgi (2 belgi + 6 raqam) → server to‘liq VIN ni topadi; 17 belgi — 1-belgi harf, oxirgi 6 tasi raqam
+    // Qo‘lda: oxirgi 8 belgi (2 belgi + 6 raqam) yoki PVI (9 raqam) → server to‘liq VIN ni topadi; 17 belgi — 1-belgi harf, oxirgi 6 tasi raqam
     var TAIL_RE = /^[A-HJ-NPR-Z0-9]{2}[0-9]{6}$/;
+    var PVI_RE = /^[0-9]{9}$/;                       // PVI — 9 raqam, VIN ni server topadi
     var FULL_MANUAL_RE = /^[A-HJ-NPR-Z][A-HJ-NPR-Z0-9]{10}[0-9]{6}$/;
     var SEND_DATA_MAX_BYTES = 4000;                  // Telegram sendData chegarasi (4096) dan biroz kam
 
@@ -459,8 +460,8 @@
             if (saveVin(value, sector, true)) manualEl.value = '';
             return;
         }
-        if (value.length !== 8 || !TAIL_RE.test(value)) {
-            setStatus('VIN ning oxirgi 8 belgisini (oxirgi 6 tasi raqam) yoki to‘liq 17 belgini kiriting.', true);
+        if (!TAIL_RE.test(value) && !PVI_RE.test(value)) {
+            setStatus('VIN oxirgi 8 belgisi (oxirgi 6 tasi raqam), PVI (9 raqam) yoki to‘liq 17 belgini kiriting.', true);
             haptic('error');
             return;
         }
