@@ -48,7 +48,7 @@
         .sector button, .finish { border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-text); font-size: 15px; padding: 0 14px; }
         .sector .cancel { background: var(--card); color: var(--text); }
         .camera { display: none; }
-        .finish { display: none; width: calc(100% - 20px); margin: 4px 10px 24px; padding: 13px; font-weight: 600; }
+        .finish { display: none; width: calc(100% - 20px); margin: 4px 10px 8px; padding: 13px; font-weight: 600; }
         .finish:disabled { opacity: .6; }
         .torch { position: absolute; right: 10px; bottom: 10px; z-index: 2; display: none; border: 0; border-radius: 22px; padding: 10px 14px; font-size: 15px; background: rgba(0, 0, 0, .55); color: #fff; }
         .torch.on { background: #ffd60a; color: #000; }
@@ -95,9 +95,10 @@
 <div class="fallback" id="fallback">
     <p>Kamera ochilmadi. VIN ni yuqoridagi maydonga qo‘lda kiriting (oxirgi 8 belgi, PVI 9 raqam yoki to‘liq 17 belgi).</p>
 </div>
+<!-- «Jo‘natish» skanerlangan VIN lar ro‘yxatining tepasida -->
+<button type="button" class="finish" id="sendBtn">📤 Jo‘natish</button>
 <ul class="list" id="list"></ul>
 <div class="empty" id="empty">Hali saqlangan VIN yo‘q.</div>
-<button type="button" class="finish" id="sendBtn">📤 Jo‘natish</button>
 <script>
 (function () {
     'use strict';
