@@ -137,6 +137,7 @@
     var sending = false;
     var items = loadItems();
     var torchEl = document.getElementById('torch');
+    var TORCH_CAM_KEY = 'tmm.torchCam'; // chirog'i bor orqa kamera deviceId (yoki 'none')
     var torchWanted = false;  // foydalanuvchi chiroqni yoqqan — keyingi ochilishda ham yonadi
     // items: [{s: sektor, v: VIN, m: 1 — qo‘lda kiritilgan (yo‘q — kamera/QR), t: 1 — API siz: server oxirgi 8 belgidan topadi}]
     var keepEl = document.getElementById('keepSector');
@@ -339,10 +340,95 @@
         });
     }
 
-    function setupTorch() {
-        if (!torchSupported()) { torchEl.style.display = 'none'; return; }
+    function showTorch() {
         torchEl.style.display = 'block';
         if (torchWanted) setTorch(true);
+    }
+
+    /**
+     * Samsung (A-seriya va b.): facingMode=environment ko'pincha chiroqsiz orqa kamerani (keng burchak / chuqurlik)
+     * tanlaydi, yoki torch imkoniyati kamera ishga tushgandan biroz keyin chiqadi. Shuning uchun:
+     *  1) bir oz kutib qayta tekshiramiz;
+     *  2) bo'lmasa boshqa orqa kameralarni birma-bir sinab, chirog'i borini topamiz va uni eslab qolamiz
+     *     (keyingi ochilishda darhol shu kamera). Hech birida bo'lmasa — "none" eslab qolinadi, qayta qidirilmaydi.
+     */
+    function setupTorch() {
+        torchEl.style.display = 'none';
+        if (torchSupported()) { showTorch(); return; }
+        var opened = stream;
+        setTimeout(function () {
+            if (stream !== opened || currentSector === null) return;
+            if (torchSupported()) { showTorch(); return; }
+            if (savedTorchCam() === 'none' || torchSearching) return;
+            findTorchCamera();
+        }, 700);
+    }
+
+    function savedTorchCam() {
+        try { return localStorage.getItem(TORCH_CAM_KEY); } catch (e) { return null; }
+    }
+    function saveTorchCam(id) {
+        try { if (id) localStorage.setItem(TORCH_CAM_KEY, id); else localStorage.removeItem(TORCH_CAM_KEY); } catch (e) { /* ixtiyoriy */ }
+    }
+
+    function videoConstraints(deviceId) {
+        var v = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+        if (deviceId) v.deviceId = { exact: deviceId }; else v.facingMode = { ideal: 'environment' };
+        return { audio: false, video: v };
+    }
+
+    var torchSearching = false;
+
+    function findTorchCamera() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+        var track = videoTrack();
+        var currentId = track && track.getSettings ? track.getSettings().deviceId : null;
+        torchSearching = true;
+        navigator.mediaDevices.enumerateDevices().then(function (devices) {
+            var cams = devices.filter(function (d) { return d.kind === 'videoinput' && d.deviceId && d.deviceId !== currentId; });
+            var front = /front|user|selfie/i;
+            var back = cams.filter(function (d) { return !front.test(d.label || ''); });
+            // "camera2 0" — Android'da odatda asosiy orqa kamera (chiroqli)
+            back.sort(function (a, b) { return (/\b0\b/.test(b.label) ? 1 : 0) - (/\b0\b/.test(a.label) ? 1 : 0); });
+            if (!back.length) { torchSearching = false; saveTorchCam('none'); return; }
+            var sector = currentSector;
+            // Ko'p Android telefon ikki kamerani bir vaqtda ochmaydi: avval joriysini yopamiz
+            if (stream) { stream.getTracks().forEach(function (t) { t.stop(); }); stream = null; }
+            (function tryNext(i) {
+                if (currentSector !== sector) { torchSearching = false; return; }
+                if (i >= back.length) {
+                    // Chiroqli kamera yo'q — asl kameraga qaytamiz
+                    saveTorchCam('none');
+                    return openStream(currentId).then(function () { torchSearching = false; });
+                }
+                navigator.mediaDevices.getUserMedia(videoConstraints(back[i].deviceId)).then(function (s) {
+                    var t = s.getVideoTracks()[0];
+                    var caps = {};
+                    try { caps = t.getCapabilities ? t.getCapabilities() : {}; } catch (e) { /* yo'q */ }
+                    if (!caps.torch || currentSector !== sector) {
+                        s.getTracks().forEach(function (x) { x.stop(); });
+                        return tryNext(i + 1);
+                    }
+                    saveTorchCam(back[i].deviceId);
+                    return attachStream(s).then(function () { torchSearching = false; showTorch(); });
+                }).catch(function () { tryNext(i + 1); });
+            })(0);
+        }).catch(function () { torchSearching = false; });
+    }
+
+    function attachStream(s) {
+        if (currentSector === null) { s.getTracks().forEach(function (t) { t.stop(); }); return Promise.resolve(); }
+        stream = s;
+        video.srcObject = s;
+        return video.play().catch(function () { /* keyingi kadrda o'ynaydi */ });
+    }
+
+    function openStream(deviceId) {
+        return navigator.mediaDevices.getUserMedia(videoConstraints(deviceId))
+            .catch(function () { return navigator.mediaDevices.getUserMedia(videoConstraints(null)); })
+            .then(attachStream)
+            .then(function () { if (torchSupported()) showTorch(); })
+            .catch(function (e) { showFallback('Kamerani ochib bo‘lmadi: ' + (e && e.message ? e.message : e)); });
     }
 
     torchEl.addEventListener('click', function () {
@@ -776,9 +862,13 @@
         cameraEl.style.display = 'block';
         cameraEl.classList.remove('paused');
         setStatus('Sektor ' + currentSector + ': kamera ochilmoqda…');
-        navigator.mediaDevices.getUserMedia({
-            audio: false,
-            video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+        // Avval chirog'i bor deb eslab qolingan orqa kamera; topilmasa (o'chirilgan/yangilangan) — odatdagidek
+        var torchCam = savedTorchCam();
+        var preferred = torchCam && torchCam !== 'none' ? torchCam : null;
+        navigator.mediaDevices.getUserMedia(videoConstraints(preferred)).catch(function (e) {
+            if (!preferred || (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError'))) throw e;
+            saveTorchCam(null);
+            return navigator.mediaDevices.getUserMedia(videoConstraints(null));
         }).then(function (s) {
             if (currentSector === null) { s.getTracks().forEach(function (t) { t.stop(); }); return null; }
             stream = s;
