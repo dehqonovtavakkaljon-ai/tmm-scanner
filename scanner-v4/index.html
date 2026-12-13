@@ -10,7 +10,8 @@
          URL: ?w=<ombor>&lat=&lng=&r=<m>&s=scan|loc — ombor zonasi (bot qo‘shadi). Zona tekshiruvi bu yerda faqat ko‘rsatish uchun, qaror serverda. -->
     <script src="https://telegram.org/js/telegram-web-app.js"></script>
     <!-- Shtrix-kod kutubxonasi (DataMatrix, QR, Code128, Code39). Brauzerda BarcodeDetector bo‘lsa, avval o‘sha ishlatiladi. -->
-    <script src="https://cdn.jsdelivr.net/npm/zxing-wasm@2/dist/iife/reader/index.js"></script>
+    <!-- Versiya qotirilgan: oflayn keshi (sw.js) aynan shu fayllarni saqlaydi. Yangilasangiz sw.js dagi URL va CACHE ni ham o‘zgartiring. -->
+    <script src="https://cdn.jsdelivr.net/npm/zxing-wasm@2.2.4/dist/iife/reader/index.js"></script>
     <style>
         :root {
             --bg: var(--tg-theme-bg-color, #ffffff);
@@ -64,10 +65,12 @@
                             border-radius: 10px; border: 1px solid var(--hint); background: var(--card); color: var(--text); }
         .manual-row button { border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-text); font-size: 15px; padding: 0 14px; }
         .manual-row button:disabled { opacity: .6; }
+        .net { display: none; margin: 10px 10px 0; padding: 10px 12px; border-radius: 10px; background: #ff9f0a26; font-size: 14px; }
         .tag { font-size: 12px; font-weight: 500; color: var(--hint); margin-left: 6px; }
     </style>
 </head>
 <body>
+<div class="net" id="net">📴 Internet yo‘q. Skanerlash ishlaydi — VIN'lar telefonda saqlanadi. Aloqa bo‘lganda «📤 Jo‘natish» ni bosing.</div>
 <div class="geo" id="geo">📍 Joylashuv aniqlanmoqda…<button type="button" id="geoSettings">⚙️ Joylashuv ruxsatini yoqish</button></div>
 <div class="loc-panel" id="locPanel">
     <b id="locTitle">Ombor hududida ekaningizni tasdiqlash</b>
@@ -117,6 +120,8 @@
     var PVI_RE = /^[0-9]{9}$/;                       // PVI — 9 raqam, VIN ni server topadi
     var FULL_MANUAL_RE = /^[A-HJ-NPR-Z][A-HJ-NPR-Z0-9]{10}[0-9]{6}$/;
     var SEND_DATA_MAX_BYTES = 4000;                  // Telegram sendData chegarasi (4096) dan biroz kam
+    var LAST_INSIDE_KEY = 'tmm-scanner-last-inside'; // oxirgi ICHKI nuqta — sahifa qayta ochilsa ham saqlanadi (12 soat)
+    var FETCH_TIMEOUT_MS = 25000;                    // sekin/uzilgan aloqada so‘rov shu vaqtdan keyin to‘xtatiladi
 
     var tg = window.Telegram && window.Telegram.WebApp;
     var video = document.getElementById('video');
@@ -180,6 +185,53 @@
     function setStatus(text, isError) {
         statusEl.textContent = text;
         statusEl.className = 'status' + (isError ? ' error' : '');
+    }
+
+    // ---------------------------------------------------------------- internet (oflayn rejim)
+
+    /** navigator.onLine=false — aniq internet yo‘q; true — bor bo‘lishi mumkin (server baribir javob bermasligi mumkin) */
+    function isOffline() { return navigator.onLine === false; }
+
+    /** fetch tarmoq xatosi (internet/server yo‘q, vaqt tugadi) — server javobi emas */
+    function isNetworkError(e) {
+        return !!e && e.network === true;
+    }
+
+    /** POST + JSON javob; vaqt chegarasi bilan. Tarmoq xatosi → e.network = true; 5xx (server/proksi ishlamayapti) ham tarmoq xatosi */
+    function postJson(path, payload) {
+        var controller = window.AbortController ? new AbortController() : null;
+        var timer = controller ? setTimeout(function () { controller.abort(); }, FETCH_TIMEOUT_MS) : null;
+        // text/plain — brauzer oldindan (preflight) so‘rov yubormaydi
+        return fetch(API + path, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+            body: JSON.stringify(payload),
+            signal: controller ? controller.signal : undefined
+        }).then(function (r) {
+            return r.json().catch(function () {
+                var err = new Error('HTTP ' + r.status);
+                if (r.status >= 500 || r.status === 0) err.network = true;
+                throw err;
+            });
+        }).catch(function (e) {
+            if (e && (e.name === 'TypeError' || e.name === 'AbortError')) e.network = true;
+            throw e;
+        }).then(function (res) {
+            if (timer) clearTimeout(timer);
+            return res;
+        }, function (e) {
+            if (timer) clearTimeout(timer);
+            throw e;
+        });
+    }
+
+    function renderNet() {
+        document.getElementById('net').style.display = isOffline() && !LOC_ONLY ? 'block' : 'none';
+    }
+
+    function offlineText() {
+        return '📴 Server bilan aloqa yo‘q. ' + items.length + ' ta VIN telefonda saqlanib turibdi (sahifa yopilsa ham yo‘qolmaydi) — ' +
+            'internet bo‘lganda «📤 Jo‘natish» ni qayta bosing.';
     }
 
     function extractVins(text) {
@@ -565,24 +617,29 @@
             return;
         }
         rememberSector(sector);
-        if (!API) {
-            // Server manzili yo‘q — VIN jo‘natilganda serverda (AS400) topiladi
-            if (saveVin(value, sector, true, true)) manualEl.value = '';
+        if (!API || isOffline()) {
+            // Server manzili yo‘q yoki internet yo‘q — VIN jo‘natilganda serverda (AS400) topiladi
+            if (saveVin(value, sector, true, true)) {
+                manualEl.value = '';
+                if (API) setStatus('📴 Internet yo‘q: ' + value + ' → sektor ' + sector + ' saqlandi. To‘liq VIN jo‘natilganda serverda topiladi.');
+            }
             return;
         }
         lookingUp = true;
         document.getElementById('manualAdd').disabled = true;
         setStatus('⏳ ' + value + ' bo‘yicha VIN qidirilmoqda…');
-        fetch(API + '/api/telegram/webapp/vin-tail', {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-            body: JSON.stringify({ initData: (tg && tg.initData) || '', tail: value })
-        }).then(function (r) {
-            return r.json().catch(function () { return { success: false, message: 'HTTP ' + r.status }; });
-        }).then(function (res) {
+        postJson('/api/telegram/webapp/vin-tail', { initData: (tg && tg.initData) || '', tail: value }).then(function (res) {
             if (!res || !res.success || !res.vin) throw new Error(res && res.message ? res.message : 'VIN topilmadi');
             if (saveVin(String(res.vin).toUpperCase(), sector, true)) manualEl.value = '';
         }).catch(function (e) {
+            if (isNetworkError(e)) {
+                // Aloqa yo‘q — kod o‘zi saqlanadi, to‘liq VIN jo‘natishda serverda topiladi
+                if (saveVin(value, sector, true, true)) {
+                    manualEl.value = '';
+                    setStatus('📴 Server bilan aloqa yo‘q: ' + value + ' → sektor ' + sector + ' saqlandi. To‘liq VIN jo‘natilganda serverda topiladi.');
+                }
+                return;
+            }
             haptic('error');
             setStatus('❗ ' + (e && e.message ? e.message : e), true);
         }).then(function () {
@@ -607,6 +664,11 @@
         var loc = ZONE
             ? (lastInside && Date.now() - lastInside.ts <= INSIDE_SEND_MAX_MS ? lastInside : null)
             : (fix && fix.acc <= MAX_ACCURACY_M ? fix : null);
+        if (isOffline()) {
+            haptic('warning');
+            setStatus(offlineText(), true);
+            return;
+        }
         if (!API) {
             // Server manzili yo‘q — Telegram sendData ({"t":"multi"}): sahifa yopiladi, natija botda
             var multi = { t: 'multi', i: batch.map(function (x) { return x.m ? [x.s, x.v, 1] : [x.s, x.v]; }) };
@@ -626,14 +688,7 @@
         sending = true;
         updateMainButton();
         setStatus('⏳ Serverga jo‘natilmoqda…');
-        // text/plain — brauzer oldindan (preflight) so‘rov yubormaydi
-        fetch(API + '/api/telegram/webapp/scans', {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
-            body: JSON.stringify(body)
-        }).then(function (r) {
-            return r.json().catch(function () { return { success: false, message: 'HTTP ' + r.status }; });
-        }).then(function (res) {
+        postJson('/api/telegram/webapp/scans', body).then(function (res) {
             if (!res || !res.success) throw new Error(res && res.message ? res.message : 'Server xatosi');
             var okSectors = {};
             var failed = [];
@@ -654,6 +709,7 @@
                 (failed.length ? '⚠️ Qabul qilinmadi: ' + failed.join(', ') + ' — sababi botda.' : 'Keyingi sektorni kiriting.'), failed.length > 0);
         }).catch(function (e) {
             haptic('error');
+            if (isNetworkError(e)) { setStatus(offlineText(), true); return; }
             setStatus('❗ Jo‘natilmadi: ' + (e && e.message ? e.message : e) + '. VIN\'lar saqlanib qoldi — qayta urinib ko‘ring.', true);
         }).then(function () {
             sending = false;
@@ -745,8 +801,24 @@
         if (!isFinite(lat) || !isFinite(lng)) return;
         geoError = null;
         fix = { lat: lat, lng: lng, acc: isFinite(acc) && acc > 0 ? acc : 9999, ts: ts || Date.now() };
-        if (ZONE && fix.acc <= MAX_ACCURACY_M && distanceOf(fix) <= ZONE.r) lastInside = fix;
+        if (ZONE && fix.acc <= MAX_ACCURACY_M && distanceOf(fix) <= ZONE.r) {
+            lastInside = fix;
+            try { localStorage.setItem(LAST_INSIDE_KEY, JSON.stringify({ z: [ZONE.lat, ZONE.lng, ZONE.r], f: fix })); } catch (e) { /* ixtiyoriy */ }
+        }
         renderGeo();
+    }
+
+    /** Sahifa qayta ochilganda (masalan, internet tufayli) shu omborning oxirgi ichki nuqtasi tiklanadi; server baribir yoshini tekshiradi */
+    function restoreLastInside() {
+        if (!ZONE) return;
+        try {
+            var saved = JSON.parse(localStorage.getItem(LAST_INSIDE_KEY) || 'null');
+            var f = saved && saved.f;
+            if (!f || !saved.z || saved.z[0] !== ZONE.lat || saved.z[1] !== ZONE.lng || saved.z[2] !== ZONE.r) return;
+            if (!(f.ts <= Date.now() && Date.now() - f.ts <= INSIDE_SEND_MAX_MS)) return;
+            if (!(f.acc <= MAX_ACCURACY_M) || distanceOf(f) > ZONE.r) return;
+            lastInside = { lat: f.lat, lng: f.lng, acc: f.acc, ts: f.ts };
+        } catch (e) { /* ixtiyoriy */ }
     }
 
     function onGeoError(kind) {
@@ -954,8 +1026,32 @@
         if (items.length) setStatus(items.length + ' ta VIN avvalgi ochilishdan saqlangan. Jo‘nating yoki sektor kiriting.');
         setTimeout(function () { sectorEl.focus(); }, 300);
     }
+    restoreLastInside();
     startGeo();
     setInterval(renderGeo, 5000);
+
+    // ---------------------------------------------------------------- oflayn: kesh va internet holati
+    renderNet();
+    window.addEventListener('online', function () {
+        renderNet();
+        if (!LOC_ONLY && items.length && !sending && !scanning) setStatus('🌐 Internet qaytdi. ' + items.length + ' ta VIN ni «📤 Jo‘natish» bilan yuboring.');
+    });
+    window.addEventListener('offline', function () {
+        renderNet();
+        if (!LOC_ONLY && !scanning) setStatus('📴 Internet uzildi. Skanerlashda davom eting — VIN\'lar telefonda saqlanadi.');
+    });
+    // Sahifa fayllarini telefonda saqlash (keyingi ochilishda internet yo‘q/sekin bo‘lsa ham ochiladi).
+    // Android Telegram'da ishlaydi; iPhone Telegram'da service worker bo‘lmasligi mumkin — u holda oddiy rejim.
+    if ('serviceWorker' in navigator) {
+        try { navigator.serviceWorker.register('sw.js').catch(function () { /* ixtiyoriy */ }); } catch (e) { /* ixtiyoriy */ }
+    }
+    // Shtrix-kod .wasm ni internet bor paytda oldindan yuklab qo‘yamiz — keyin aloqa uzilsa ham kamera VIN o‘qiydi
+    if (!LOC_ONLY && window.ZXingWASM && window.ZXingWASM.prepareZXingModule) {
+        try {
+            var warm = window.ZXingWASM.prepareZXingModule({ fireImmediately: true });
+            if (warm && warm.catch) warm.catch(function () { /* oflayn — kamera ochilganda qayta uriniladi */ });
+        } catch (e) { /* ixtiyoriy */ }
+    }
 })();
 </script>
 </body>
