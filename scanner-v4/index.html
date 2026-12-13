@@ -104,8 +104,8 @@
     'use strict';
     var MAX_ITEMS = 500;               // serverdagi chegara bilan bir xil
     var MAX_ACCURACY_M = 200;
-    var FRESH_MS = 2 * 60 * 1000;
-    var INSIDE_SEND_MAX_MS = 28 * 60 * 1000;
+    var FRESH_MS = 5 * 60 * 1000;           // joylashuv tasdiqlash uchun nuqta shu vaqtdan eski bo‘lmasin
+    var INSIDE_SEND_MAX_MS = 12 * 60 * 60 * 1000; // yuborishda oxirgi ICHKI nuqta (server ham 12 soatgacha qabul qiladi)
     var VIN_RE = /(?:^|[^A-Z0-9])I?([A-HJ-NPR-Z0-9]{17})(?![A-Z0-9])/g;
     var FORMATS_NATIVE = ['data_matrix', 'qr_code', 'code_128', 'code_39'];
     var FORMATS_ZXING = ['DataMatrix', 'QRCode', 'Code128', 'Code39'];
@@ -607,12 +607,12 @@
     }
 
     /**
-     * Yangi VIN qo‘shish: hozirgi aniq nuqta ombor hududida bo‘lsa. Joylashuvga ruxsat yo‘q / GPS ishlamasa — qo‘shiladi,
-     * server botdagi (jonli) joylashuv bo‘yicha tekshiradi. Zona noma’lum bo‘lsa — server hal qiladi.
+     * Yangi VIN qo‘shish: asosiy maqsad — VIN o‘qish, joylashuv ikkinchi darajada. Faqat yangi (5 daqiqa ichidagi) aniq
+     * nuqta ombor hududidan TASHQARIDA bo‘lsa to‘xtatiladi. Joylashuv eski / aniqlanmoqda / aniqligi past / ruxsat yo‘q —
+     * VIN qo‘shiladi, server oxirgi ma’lum ichki joylashuvni yozadi.
      */
     function canAddVins() {
-        var state = geoState();
-        return state === 'inside' || state === 'nozone' || state === 'denied' || state === 'unavailable';
+        return geoState() !== 'outside';
     }
 
     function canConfirm() {
