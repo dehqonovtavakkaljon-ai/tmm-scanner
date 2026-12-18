@@ -170,6 +170,12 @@
     var autoTimer = null;     // sektor yozilgach kamerani avtomatik ochish taymeri
     var AUTO_OPEN_MS = 800;   // sektor yozib to‘xtagandan keyin (to‘liq xonada — darhol)
     var AUTO_RESUME_MS = 1500; // 📌 sektor eslab qolingan: VIN saqlangach kamera shu vaqtdan keyin o‘zi davom etadi
+    // Aniqlik: bir xil VIN ketma-ket bir necha kadrda o‘qilgandagina qabul qilinadi (tasodifiy xato o‘qish o‘tmaydi)
+    var CONFIRM_2D = 2;          // QR / DataMatrix (xato tuzatish kodi bor) — ~0,2–0,3 s
+    var CONFIRM_1D = 3;          // Code128 / Code39 (xatoga moyilroq) — ~0,4 s
+    var CONFIRM_WINDOW_MS = 1500;
+    var pending = { vin: null, count: 0, at: 0 };
+    var lastRejectedVin = null;
 
     function loadItems() {
         try {
@@ -243,6 +249,11 @@
             if (/[0-9]/.test(m[1]) && found.indexOf(m[1]) < 0) found.push(m[1]);
         }
         return found;
+    }
+
+    /** Kamera o‘qigan VIN: 17 belgi (I/O/Q yo‘q), 1-belgi harf, oxirgi 6 tasi raqam — qo‘lda kiritish qoidasi bilan bir xil */
+    function isValidScannedVin(vin) {
+        return FULL_MANUAL_RE.test(vin);
     }
 
     function haptic(type) {
@@ -424,7 +435,7 @@
     }
 
     function videoConstraints(deviceId) {
-        var v = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+        var v = { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } };
         if (deviceId) v.deviceId = { exact: deviceId }; else v.facingMode = { ideal: 'environment' };
         return { audio: false, video: v };
     }
@@ -468,8 +479,26 @@
         }).catch(function () { torchSearching = false; });
     }
 
+    /**
+     * Aniqlik uchun kamera sozlamasi (telefon qo‘llasa): uzluksiz avtofokus va avto-ekspozitsiya.
+     * Qo‘llamasa — jim o‘tib ketadi (iPhone/eski Android'da kamera o‘zi avtofokusda ishlaydi).
+     */
+    function tuneCamera(s) {
+        var track = s && s.getVideoTracks ? s.getVideoTracks()[0] : null;
+        if (!track || !track.getCapabilities || !track.applyConstraints) return;
+        var caps = {};
+        try { caps = track.getCapabilities() || {}; } catch (e) { return; }
+        var adv = [];
+        if (caps.focusMode && caps.focusMode.indexOf('continuous') >= 0) adv.push({ focusMode: 'continuous' });
+        if (caps.exposureMode && caps.exposureMode.indexOf('continuous') >= 0) adv.push({ exposureMode: 'continuous' });
+        if (caps.whiteBalanceMode && caps.whiteBalanceMode.indexOf('continuous') >= 0) adv.push({ whiteBalanceMode: 'continuous' });
+        if (!adv.length) return;
+        track.applyConstraints({ advanced: adv }).catch(function () { /* ixtiyoriy */ });
+    }
+
     function attachStream(s) {
         if (currentSector === null) { s.getTracks().forEach(function (t) { t.stop(); }); return Promise.resolve(); }
+        tuneCamera(s);
         stream = s;
         video.srcObject = s;
         return video.play().catch(function () { /* keyingi kadrda o'ynaydi */ });
@@ -512,6 +541,7 @@
         cameraEl.classList.remove('paused');
         document.getElementById('fallback').style.display = 'none';
         scanning = true;
+        pending = { vin: null, count: 0, at: 0 };
         setStatus('Sektor ' + currentSector + ': kamerani VIN shtrix-kodiga qarating.');
         if (!looping) { looping = true; loop(); }
     }
@@ -540,11 +570,45 @@
         document.getElementById('sectorCancel').style.display = 'none';
     }
 
-    function addFromText(text) {
-        if (currentSector === null) return;
-        var found = extractVins(text);
-        if (!found.length) return;
-        saveVin(found[0], currentSector, false);
+    function is2D(format) {
+        return /qr|matrix/i.test(String(format || ''));
+    }
+
+    /** Bitta kadrda o‘qilgan kodlar: [{text, format}]. VIN faqat bir necha kadrda bir xil o‘qilsa saqlanadi */
+    function handleFrame(codes) {
+        if (currentSector === null || !codes.length) return;
+        var valid = [], bad = null, twoD = {};
+        codes.forEach(function (c) {
+            extractVins(c.text).forEach(function (v) {
+                if (isValidScannedVin(v)) {
+                    if (valid.indexOf(v) < 0) valid.push(v);
+                    if (is2D(c.format)) twoD[v] = true;
+                } else if (bad === null) bad = v;
+            });
+        });
+        if (valid.length > 1) {
+            // Kadrda bir nechta mashina yorlig‘i — qaysi biri ekanini taxmin qilmaymiz
+            pending = { vin: null, count: 0, at: 0 };
+            setStatus('⚠️ Kadrda ' + valid.length + ' ta VIN bor. Kamerani faqat bitta yorliqqa yaqinlashtiring.', true);
+            return;
+        }
+        if (!valid.length) {
+            if (bad !== null && bad !== lastRejectedVin) {
+                lastRejectedVin = bad;
+                setStatus('⚠️ ' + bad + ' — VIN noto‘g‘ri o‘qildi (1-belgi harf, oxirgi 6 tasi raqam bo‘lishi kerak). Kamerani yaqinroq tuting.', true);
+            }
+            return;
+        }
+        lastRejectedVin = null;
+        var vin = valid[0];
+        var now = Date.now();
+        if (pending.vin === vin && now - pending.at <= CONFIRM_WINDOW_MS) pending.count++;
+        else pending = { vin: vin, count: 1, at: now };
+        pending.at = now;
+        var need = twoD[vin] ? CONFIRM_2D : CONFIRM_1D;
+        if (pending.count < need) return;
+        pending = { vin: null, count: 0, at: 0 };
+        saveVin(vin, currentSector, false);
     }
 
     /** VIN ni sektor bilan saqlash (kamera/QR yoki qo‘lda — manual). Saqlangach kamera to‘xtatiladi, lekin yopilmaydi */
@@ -886,7 +950,9 @@
         var options = { formats: FORMATS_ZXING, tryHarder: true, maxNumberOfSymbols: 4 };
         var fn = lib.readBarcodes || lib.readBarcodesFromImageData;
         return fn(imageData, options).then(function (results) {
-            return (results || []).map(function (r) { return r.text; });
+            // isValid=false — kutubxonaning o‘zi shubhali deb belgilagan natija
+            return (results || []).filter(function (r) { return r.isValid !== false; })
+                .map(function (r) { return { text: r.text, format: r.format }; });
         });
     }
 
@@ -896,7 +962,7 @@
         var job;
         if (detector) {
             job = detector.detect(video).then(function (codes) {
-                return codes.map(function (c) { return c.rawValue; });
+                return codes.map(function (c) { return { text: c.rawValue, format: c.format }; });
             });
         } else {
             // Kadr markaziy qismi (ramka) — tezroq va aniqroq
@@ -907,8 +973,8 @@
             ctx.drawImage(video, (w - cw) / 2, (h - ch) / 2, cw, ch, 0, 0, cw, ch);
             job = zxingRead(ctx.getImageData(0, 0, cw, ch));
         }
-        return job.then(function (texts) {
-            texts.forEach(addFromText);
+        return job.then(function (codes) {
+            handleFrame(codes);
         }).catch(function (e) {
             setStatus(e.message || String(e), true);
         }).then(function () { busy = false; });
@@ -943,6 +1009,7 @@
             return navigator.mediaDevices.getUserMedia(videoConstraints(null));
         }).then(function (s) {
             if (currentSector === null) { s.getTracks().forEach(function (t) { t.stop(); }); return null; }
+            tuneCamera(s);
             stream = s;
             video.srcObject = s;
             return video.play().then(function () { return detector || setupNativeDetector(); });

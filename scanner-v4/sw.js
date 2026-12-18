@@ -7,7 +7,7 @@
  */
 'use strict';
 
-var CACHE = 'tmm-scanner-v4-1';
+var CACHE = 'tmm-scanner-v4-2';
 var ZXING = 'https://cdn.jsdelivr.net/npm/zxing-wasm@2.2.4/dist/iife/reader/index.js';
 var ZXING_WASM = 'https://fastly.jsdelivr.net/npm/zxing-wasm@2.2.4/dist/reader/zxing_reader.wasm';
 var TG_SCRIPT = 'https://telegram.org/js/telegram-web-app.js';
